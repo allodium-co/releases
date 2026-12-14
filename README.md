@@ -16,8 +16,9 @@ can audit the full trust chain.
 
 ## Publishing model (no commits per re-sign)
 
-Offline-signed metadata (`root`, `targets`, `revocations.json`, `holds/`, and
-release manifests under `targets/`) is committed and reviewed on `main`.
+Offline-signed metadata (`root`, `targets`, `revocations.json`, `holds/`,
+release manifests under `targets/`, and digest-pinned chart archives under
+`charts/`) is committed and reviewed on `main`.
 
 Online metadata (`snapshot` and `timestamp`) is **never committed** to git.
 `.github/workflows/resign-staging.yml` runs on a daily schedule (and on merges
@@ -27,8 +28,9 @@ preserve strict TUF version monotonicity, fails closed on HTTP 404 unless an
 explicit `initial_publish=true` bootstrap dispatch is requested, re-signs
 `snapshot` and `timestamp` with the `STAGING_ONLINE_SIGNING_KEY` secret in the
 `main`-only `staging-signing` environment, verifies the complete assembled feed
-with `allodium-release verify` and `release-verifier verify`
-(`releasetrust.Verify`) including a stateful upgrade check (with outage
+with `allodium-release verify`, `release-verifier verify`
+(`releasetrust.Verify`), and `release-verifier render`, including a stateful
+upgrade check (with outage
 recovery if the live feed already expired), retains the previous 1–2 snapshot
 files across CDN cache transitions, and deploys the static artifact directly to
 GitHub Pages.

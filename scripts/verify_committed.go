@@ -18,6 +18,7 @@ import (
 
 	"github.com/allodium-co/contract/release"
 	"github.com/allodium-co/dataplane/internal/releasetrust"
+	"github.com/allodium-co/dataplane/internal/releaseverifier"
 	"github.com/theupdateframework/go-tuf/v2/metadata"
 	"github.com/theupdateframework/go-tuf/v2/metadata/trustedmetadata"
 )
@@ -187,13 +188,18 @@ func verifyCommittedRepo(repoDir, pinnedPath, channelStr string, minSeq int64) e
 		return err
 	}
 
-	count, err := verifyTargets(repoDir, targetsMeta, *sigsumCfg, ch, minSeq)
+	count, latestManifest, err := verifyTargets(repoDir, targetsMeta, *sigsumCfg, ch, minSeq)
 	if err != nil {
 		return err
 	}
 
-	fmt.Printf("Verified committed staging metadata: root=v%d targets=v%d revocations=v%d sigsum=%s releases=%d\n",
-		tm.Root.Signed.Version, targetsMeta.Signed.Version, revList.Version, sigsumCfg.Mode, count)
+	rendered, err := verifyLatestCharts(repoDir, latestManifest)
+	if err != nil {
+		return err
+	}
+
+	fmt.Printf("Verified committed staging metadata: root=v%d targets=v%d revocations=v%d sigsum=%s releases=%d latest=%s(seq=%d) rendered_objects=%d\n",
+		tm.Root.Signed.Version, targetsMeta.Signed.Version, revList.Version, sigsumCfg.Mode, count, latestManifest.Version, latestManifest.Sequence, rendered)
 	return nil
 }
 
@@ -358,7 +364,7 @@ func verifyTargets(
 	sigsumCfg releasetrust.SigsumConfig,
 	channel release.Channel,
 	minSeq int64,
-) (int, error) {
+) (int, release.Manifest, error) {
 	paths := make([]string, 0, len(targetsMeta.Signed.Targets))
 	for p := range targetsMeta.Signed.Targets {
 		paths = append(paths, p)
@@ -367,26 +373,50 @@ func verifyTargets(
 
 	var matchingChannel int
 	var maxChannelSeq int64
+	var latestManifest release.Manifest
 	for _, p := range paths {
 		tf := targetsMeta.Signed.Targets[p]
 		manifest, err := verifySingleTarget(repoDir, p, tf, sigsumCfg)
 		if err != nil {
-			return 0, fmt.Errorf("target %s: %w", p, err)
+			return 0, release.Manifest{}, fmt.Errorf("target %s: %w", p, err)
 		}
 		if manifest.Channel == channel {
 			matchingChannel++
 			if manifest.Sequence > maxChannelSeq {
 				maxChannelSeq = manifest.Sequence
+				latestManifest = manifest
 			}
 		}
 	}
 	if matchingChannel == 0 {
-		return 0, fmt.Errorf("no releases found on channel %q", channel)
+		return 0, release.Manifest{}, fmt.Errorf("no releases found on channel %q", channel)
 	}
 	if maxChannelSeq < minSeq {
-		return 0, fmt.Errorf("highest %q sequence %d is below required minimum %d", channel, maxChannelSeq, minSeq)
+		return 0, release.Manifest{}, fmt.Errorf("highest %q sequence %d is below required minimum %d", channel, maxChannelSeq, minSeq)
 	}
-	return len(paths), nil
+	return len(paths), latestManifest, nil
+}
+
+func verifyLatestCharts(repoDir string, manifest release.Manifest) (int, error) {
+	hasChart := false
+	for _, comp := range manifest.Components {
+		if comp.Chart != nil {
+			hasChart = true
+			break
+		}
+	}
+	if !hasChart {
+		return 0, nil
+	}
+	src := releaseverifier.NewRepoChartSource(releasetrust.NewFSRepository(os.DirFS(repoDir)), "charts")
+	objs, err := releaseverifier.RenderManifest(context.Background(), manifest, src, releaseverifier.RenderOptions{})
+	if err != nil {
+		return 0, fmt.Errorf("render charts for %s (seq %d): %w", manifest.Version, manifest.Sequence, err)
+	}
+	if len(objs) == 0 {
+		return 0, fmt.Errorf("render charts for %s (seq %d): rendered 0 Kubernetes objects", manifest.Version, manifest.Sequence)
+	}
+	return len(objs), nil
 }
 
 func verifySingleTarget(repoDir, path string, tf *metadata.TargetFiles, sigsumCfg releasetrust.SigsumConfig) (release.Manifest, error) {

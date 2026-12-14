@@ -16,6 +16,7 @@ to GitHub Pages from an Actions artifact without creating commits.
 | `revocations.json` | Yes | 2-of-3 staging root keys | 180 days (staging; CLI default 30 days) |
 | `holds/<sha256>.json` | Yes (when active) | 1-of-N root or targets key | 7 days |
 | `targets/releases/<channel>/<version>.json` (+ `<sha256>.<version>.json`) | Yes | Listed in `targets` | — |
+| `charts/<name>-<version>.tgz` | Yes | Digest-pinned in release manifest | — |
 | `metadata/<N>.snapshot.json` | No (Actions artifact) | 1-of-1 online key (`STAGING_ONLINE_SIGNING_KEY` in `staging-signing` env) | 30 days, re-signed daily |
 | `metadata/timestamp.json` | No (Actions artifact) | 1-of-1 online key (`STAGING_ONLINE_SIGNING_KEY` in `staging-signing` env) | 7 days, re-signed daily |
 
@@ -36,6 +37,21 @@ release-verifier verify \
   --channel stable \
   --min-sequence 1 \
   --output json
+
+release-verifier render \
+  --feed-url https://allodium-co.github.io/releases/staging \
+  --pinned-root staging/metadata/1.root.json \
+  --channel stable \
+  --min-sequence 1
+```
+
+Re-derive the deterministic staging probe chart archive and verify its SHA-256:
+
+```bash
+go run ./scripts/build_probe_chart.go \
+  -name allodium-dataplane-compute \
+  -version 0.0.1-staging.2 \
+  -out /tmp/allodium-dataplane-compute-0.0.1-staging.2.tgz
 ```
 
 Check feed freshness across all roles (online roles >= 72h / 3d; offline roles

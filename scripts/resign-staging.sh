@@ -198,6 +198,17 @@ echo "==> Verifying assembled staging feed with release-verifier verify (release
   --min-sequence 1 \
   --output json
 
+echo "==> Verifying assembled staging feed chart fetch and render with release-verifier render"
+RENDERED_YAML="$("$VERIFIER_BIN" render \
+  --feed-dir "${OUT_DIR}/staging" \
+  --pinned-root "${OUT_DIR}/staging/metadata/1.root.json" \
+  --channel stable \
+  --min-sequence 1)"
+if [[ -z "${RENDERED_YAML}" ]]; then
+  echo "ERROR: release-verifier render produced empty output" >&2
+  exit 1
+fi
+
 if [[ -n "$PREV_FEED_DIR" ]]; then
   echo "==> Verifying stateful upgrade from previous live feed (snapshot v${OLD_SNAP_VER} -> v${NEW_SNAP_VER})"
   VERIFY_TMP="$(mktemp -d "${DATAPLANE_DIR}/.verify_upgrade.XXXXXX")"
