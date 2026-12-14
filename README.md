@@ -25,7 +25,7 @@ live on the separate `holds` branch (see [Publishing a hold](#publishing-a-hold-
 
 Online metadata (`snapshot`, `timestamp`, and the versioned holds index
 `metadata/<N>.holds-index.json`) is **never committed** to git.
-`.github/workflows/resign-staging.yml` runs on a daily schedule, on merges to
+`.github/workflows/resign-staging.yml` runs on a twice-daily schedule, on merges to
 `main` touching `staging/`, via `workflow_dispatch`, and via `workflow_run`
 after pushes to the `holds` branch. It validates the `holds` branch against
 `main`'s root, overlays verified active `staging/holds/<sha256>.json` files onto
@@ -201,8 +201,8 @@ digest is never pre-lifted.
 | `revocations.json` | 2-of-3 offline root keys | 180 days (staging; CLI default 30 days) | On revocation or prior to expiry |
 | `holds/<sha256>.json` | 1-of-N root or targets key | 7 days | Temporary soak hold only |
 | `holds-index` (`metadata/<N>.holds-index.json`) | Covered by `snapshot` (1-of-1 online key) | Bound to `snapshot` (30 days) | Every publish (retained for `N`, `N-1`, `N-2`) |
-| `snapshot` (`metadata/<N>.snapshot.json`) | 1-of-1 online key | 30 days | Daily |
-| `timestamp` (`metadata/timestamp.json`) | 1-of-1 online key | 2 days (maximum, enforced) | Daily (scheduled) |
+| `snapshot` (`metadata/<N>.snapshot.json`) | 1-of-1 online key | 30 days | Twice daily |
+| `timestamp` (`metadata/timestamp.json`) | 1-of-1 online key | 2 days (maximum, enforced) | Twice daily (scheduled) |
 
 ### Timestamp freeze window
 
@@ -212,8 +212,9 @@ published after that timestamp was signed. A hold lasts up to 7 days, so the
 timestamp expiry must be much shorter: the staging timestamp is signed with a
 **2-day** expiry, which bounds the window in which a replayed timestamp can
 hide a hold to 2 days. The scheduled run of
-`.github/workflows/resign-staging.yml` re-signs it daily, so an on-time feed
-always has roughly 24 to 48 hours left.
+`.github/workflows/resign-staging.yml` re-signs it twice daily (03:17 and
+15:17 UTC), so an on-time feed always has roughly 36 to 48 hours left and one
+delayed or skipped scheduled run cannot expire it.
 
 The limit is enforced, not only defaulted:
 
@@ -239,9 +240,9 @@ workflow would go silent too.
   than 48 hours), at least **72 hours (3 days)** remaining on
   `<N>.snapshot.json`, and **14 days** remaining on offline roles
   (`<N>.targets.json`, `revocations.json`, `<N>.root.json`). With a 2-day
-  timestamp re-signed daily, an on-time feed has 24 hours or more left, so one
-  missed run trips the alarm about 12 hours before verifiers report the feed
-  stale.
+  timestamp re-signed twice daily, an on-time feed has 36 hours or more left.
+  One missed run leaves about 24 hours; two missed runs in a row trip the alarm
+  about 12 hours before verifiers report the feed stale.
 
 ## Idle public repository behavior (60-day rule)
 
@@ -284,7 +285,7 @@ Data-plane `NetworkPolicy` rules match CIDRs only (`updater_feed_cidrs` in
 - **Keeping CIDRs current:** a dedicated `check-egress-cidrs` job in
   `.github/workflows/resign-staging.yml` compares the sorted `pages` CIDR array
   from `https://api.github.com/meta` against `staging/egress-cidrs.json` on
-  every daily run and fails visibly on drift without blocking the Pages deploy.
+  every scheduled run and fails visibly on drift without blocking the Pages deploy.
   Operators review the diff and update `staging/egress-cidrs.json` plus cluster
   `updater_feed_cidrs` Terraform inputs via pull request — egress policies are
   never mutated without review.

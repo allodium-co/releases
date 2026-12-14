@@ -522,8 +522,8 @@ PY
   HTTP_PID=""
 
   # 4. Timestamp freshness window: the freshness check refuses a timestamp
-  #    with a longer expiry than 2 days, accepts an on-time daily re-sign, and
-  #    alarms once a daily re-sign has been missed.
+  #    with a longer expiry than 2 days, still accepts the feed after one
+  #    missed twice-daily re-sign, and alarms after two missed re-signs.
   assert_timestamp_window "${TMP_DIR}/out-recovered/staging/metadata/timestamp.json" "expired-feed recovery"
   "${SCRIPT_DIR}/check-feed-freshness.sh" --feed-dir "${TMP_DIR}/out-recovered/staging" >/dev/null
 
@@ -561,11 +561,11 @@ PY
   NOW_PLUS_25H="$(python3 -c 'import datetime as dt; print((dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=25)).strftime("%Y-%m-%dT%H:%M:%SZ"))')"
   NOW_PLUS_37H="$(python3 -c 'import datetime as dt; print((dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=37)).strftime("%Y-%m-%dT%H:%M:%SZ"))')"
   if ! "${SCRIPT_DIR}/check-feed-freshness.sh" --feed-dir "${TMP_DIR}/out-recovered/staging" --now "$NOW_PLUS_25H" >/dev/null 2>&1; then
-    echo "ERROR: 2-day timestamp 25h after signing (daily re-sign running ~1h late) tripped the 12h freshness alarm" >&2
+    echo "ERROR: 2-day timestamp 25h after signing (one missed twice-daily re-sign) tripped the 12h freshness alarm" >&2
     exit 1
   fi
   if "${SCRIPT_DIR}/check-feed-freshness.sh" --feed-dir "${TMP_DIR}/out-recovered/staging" --now "$NOW_PLUS_37H" >/dev/null 2>&1; then
-    echo "ERROR: 2-day timestamp 37h after signing (missed daily re-sign) failed to trip the 12h freshness alarm" >&2
+    echo "ERROR: 2-day timestamp 37h after signing (two missed twice-daily re-signs) failed to trip the 12h freshness alarm" >&2
     exit 1
   fi
   echo "OK: timestamp expiry above 48h refused (7d and 48h10m), 47h55m accepted; 12h alarm passes at +25h and trips at +37h"
@@ -659,7 +659,7 @@ PY
   VERIFY_TMP=""
   echo "OK: single-signer targets key hold published and verifier Release status reported held"
 
-  # 7. Subsequent re-sign (e.g. daily cron) preserves the active hold and increments version.
+  # 7. Subsequent re-sign (e.g. scheduled cron) preserves the active hold and increments version.
   PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
   python3 -m http.server "$PORT" --bind 127.0.0.1 --directory "${TMP_DIR}/out-held" >/dev/null 2>&1 &
   HTTP_PID=$!
@@ -692,7 +692,7 @@ PY
     echo "ERROR: expected 4.holds-index.json to preserve ${LATEST_DIGEST} -> ${HELD_FILE_SHA}" >&2
     exit 1
   fi
-  assert_timestamp_window "${TMP_DIR}/out-held-resigned/staging/metadata/timestamp.json" "daily re-sign with active hold"
+  assert_timestamp_window "${TMP_DIR}/out-held-resigned/staging/metadata/timestamp.json" "scheduled re-sign with active hold"
   echo "OK: subsequent re-sign preserved active hold, bumped version to v4, retained N/N-1/N-2 holds-index files, and signed a 2-day timestamp"
 
   # 8. Single-signer root key hold is also accepted.

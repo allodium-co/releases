@@ -8,8 +8,8 @@ set -euo pipefail
 #     minutes of clock skew). The upper bound refuses a timestamp signed with a
 #     longer expiry than the feed allows: a replayed old-but-valid timestamp
 #     can hide a newly published hold for at most that long. With a 2-day
-#     timestamp re-signed daily, an on-time feed always has ~24h or more left,
-#     so the 12h alarm trips only after a missed daily run.
+#     timestamp re-signed twice daily, an on-time feed always has ~36h or more
+#     left, so the 12h alarm trips only after two missed scheduled runs.
 #   - snapshot: must have >= MIN_HOURS remaining (default: 72 hours / 3 days).
 #   - Offline roles (targets, revocations, root): must have >= OFFLINE_MIN_DAYS
 #     remaining (default: 14 days).

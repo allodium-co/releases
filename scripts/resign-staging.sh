@@ -22,7 +22,8 @@ SNAPSHOT_EXPIRES_DAYS=30
 # The timestamp expiry bounds the freeze window: a mirror or cache replaying an
 # old but still valid timestamp.json can hide a newly published hold for at
 # most this long. Holds last up to 7 days, so the timestamp must be much
-# shorter. The scheduled workflow re-signs daily so the feed never goes stale.
+# shorter. The scheduled workflow re-signs twice daily so the feed never goes
+# stale.
 MAX_TIMESTAMP_EXPIRES_DAYS=2
 TIMESTAMP_EXPIRES_DAYS=2
 MIN_FRESHNESS_HOURS=72

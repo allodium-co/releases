@@ -4,10 +4,13 @@ on:
   schedule:
     # The staging timestamp expires 2 days after signing (enforced by
     # scripts/resign-staging.sh and scripts/check-feed-freshness.sh). This
-    # daily re-sign keeps the feed fresh without content changes; it takes the
-    # same path as any other run (live hold carry-forward, ref SHA guards,
-    # concurrency group, deploy monotonicity check).
+    # twice-daily re-sign keeps the feed fresh without content changes, so an
+    # on-time feed always has 36h or more left and a single delayed or skipped
+    # scheduled run cannot expire it. It takes the same path as any other run
+    # (live hold carry-forward, ref SHA guards, concurrency group, deploy
+    # monotonicity check).
     - cron: '17 3 * * *'
+    - cron: '17 15 * * *'
   workflow_dispatch:
     inputs:
       initial_publish:
