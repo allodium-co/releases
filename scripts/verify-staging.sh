@@ -1,0 +1,200 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Verify committed staging metadata and repository hygiene using dataplane's
+# releasetrust verification package. Requires no secrets.
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+DATAPLANE_DIR=""
+RUN_EPHEMERAL_E2E=1
+
+usage() {
+  cat <<'EOF' >&2
+usage: verify-staging.sh --dataplane-dir <dir> [--skip-ephemeral-e2e]
+EOF
+  exit 2
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --dataplane-dir) DATAPLANE_DIR="$2"; shift 2 ;;
+    --skip-ephemeral-e2e) RUN_EPHEMERAL_E2E=0; shift 1 ;;
+    -h|--help) usage ;;
+    *) echo "unknown argument: $1" >&2; usage ;;
+  esac
+done
+
+if [[ -z "$DATAPLANE_DIR" ]]; then
+  usage
+fi
+
+echo "==> Checking repository hygiene"
+if [[ -e "${REPO_ROOT}/.claude" || -e "${REPO_ROOT}/CLAUDE.md" ]]; then
+  echo "ERROR: agent files (.claude/ or CLAUDE.md) must not exist in public releases repo" >&2
+  exit 1
+fi
+
+if find "${REPO_ROOT}/staging/metadata" -maxdepth 1 \( -name 'timestamp.json' -o -name 'snapshot.json' -o -name '*.snapshot.json' \) | grep -q .; then
+  echo "ERROR: online metadata (timestamp.json / snapshot.json) must not be committed in staging/metadata/" >&2
+  exit 1
+fi
+
+if grep -rn --exclude-dir=.git --exclude-dir=_dataplane -E -e '-----BEGIN ([A-Z0-9 ]+ )?PRIVATE KEY-----' "$REPO_ROOT"; then
+  echo "ERROR: private key material detected in repository" >&2
+  exit 1
+fi
+
+PROD_FILES="$(find "${REPO_ROOT}/production" -mindepth 1 -maxdepth 2 | sort)"
+if [[ "$PROD_FILES" != "${REPO_ROOT}/production/README.md" ]]; then
+  echo "ERROR: production/ must remain reserved with only README.md until key ceremony (found: ${PROD_FILES})" >&2
+  exit 1
+fi
+
+python3 - "${REPO_ROOT}/staging/egress-cidrs.json" <<'PY'
+import ipaddress, json, sys
+doc = json.load(open(sys.argv[1]))
+cidrs = doc.get("cidrs", [])
+assert isinstance(cidrs, list) and len(cidrs) > 0, "egress-cidrs.json must contain non-empty cidrs list"
+for c in cidrs:
+    ipaddress.ip_network(c, strict=True)
+print(f"OK: validated {len(cidrs)} CIDR entries in staging/egress-cidrs.json")
+PY
+
+echo "==> Verifying committed staging TUF metadata with dataplane releasetrust package"
+VERIFY_TMP=""
+TMP_DIR=""
+cleanup_verify() {
+  rm -rf "${VERIFY_TMP:-}" "${TMP_DIR:-}"
+}
+trap cleanup_verify EXIT
+
+VERIFY_TMP="$(mktemp -d "${DATAPLANE_DIR}/.verify_committed.XXXXXX")"
+cp "${SCRIPT_DIR}/verify_committed.go" "${VERIFY_TMP}/main.go"
+(
+  cd "$DATAPLANE_DIR"
+  go run "./$(basename "$VERIFY_TMP")" \
+    -repo "${REPO_ROOT}/staging" \
+    -channel stable \
+    -min-sequence 1
+)
+rm -rf "$VERIFY_TMP"
+VERIFY_TMP=""
+
+if [[ "$RUN_EPHEMERAL_E2E" == "1" ]]; then
+  echo "==> Running ephemeral end-to-end re-sign, releasetrust.Verify, and expiry-alarm test"
+  TMP_DIR="$(mktemp -d)"
+
+  CLI_BIN="${TMP_DIR}/allodium-release"
+  VERIFIER_BIN="${TMP_DIR}/release-verifier"
+  (
+    cd "$DATAPLANE_DIR"
+    CGO_ENABLED=0 go build -o "$CLI_BIN" ./cmd/allodium-release
+    CGO_ENABLED=0 go build -o "$VERIFIER_BIN" ./cmd/release-verifier
+  )
+
+  KEYS_DIR="${TMP_DIR}/keys"
+  mkdir -p "$KEYS_DIR"
+  for name in r1 r2 r3 t1 t2 t3 online; do
+    "$CLI_BIN" key generate-software --out "${KEYS_DIR}/${name}.pem" --out-pub "${KEYS_DIR}/${name}.pub.pem" >/dev/null
+  done
+
+  EPH_REPO="${TMP_DIR}/repo"
+  "$CLI_BIN" root init \
+    --repo "$EPH_REPO" \
+    --root-key "pub:${KEYS_DIR}/r1.pub.pem" \
+    --root-key "pub:${KEYS_DIR}/r2.pub.pem" \
+    --root-key "pub:${KEYS_DIR}/r3.pub.pem" \
+    --targets-key "pub:${KEYS_DIR}/t1.pub.pem" \
+    --targets-key "pub:${KEYS_DIR}/t2.pub.pem" \
+    --targets-key "pub:${KEYS_DIR}/t3.pub.pem" \
+    --snapshot-key "pub:${KEYS_DIR}/online.pub.pem" \
+    --timestamp-key "pub:${KEYS_DIR}/online.pub.pem" \
+    --sigsum-mode warn \
+    --sign-key "file:${KEYS_DIR}/r1.pem" \
+    --sign-key "file:${KEYS_DIR}/r2.pem" >/dev/null
+
+  "$CLI_BIN" add-release \
+    --repo "$EPH_REPO" \
+    --manifest "${REPO_ROOT}/staging/targets/releases/stable/0.0.1-staging.1.json" >/dev/null
+
+  cat > "${TMP_DIR}/sign_targets.go" <<'GOEOF'
+package main
+
+import (
+	"crypto"
+	"crypto/ecdsa"
+	"crypto/x509"
+	"encoding/pem"
+	"os"
+
+	"github.com/sigstore/sigstore/pkg/signature"
+	"github.com/theupdateframework/go-tuf/v2/metadata"
+)
+
+func main() {
+	t, err := metadata.Targets().FromFile(os.Args[1])
+	if err != nil {
+		panic(err)
+	}
+	t.ClearSignatures()
+	for _, p := range os.Args[2:] {
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			panic(err)
+		}
+		blk, _ := pem.Decode(raw)
+		k, err := x509.ParsePKCS8PrivateKey(blk.Bytes)
+		if err != nil {
+			panic(err)
+		}
+		s, err := signature.LoadECDSASigner(k.(*ecdsa.PrivateKey), crypto.SHA256)
+		if err != nil {
+			panic(err)
+		}
+		if _, err := t.Sign(s); err != nil {
+			panic(err)
+		}
+	}
+	out, err := t.ToBytes(true)
+	if err != nil {
+		panic(err)
+	}
+	if err := os.WriteFile(os.Args[1], out, 0o600); err != nil {
+		panic(err)
+	}
+}
+GOEOF
+
+  (
+    cd "$DATAPLANE_DIR"
+    go run "${TMP_DIR}/sign_targets.go" \
+      "${EPH_REPO}/metadata/1.targets.json" \
+      "${KEYS_DIR}/t1.pem" \
+      "${KEYS_DIR}/t2.pem"
+  )
+  cp "${EPH_REPO}/metadata/1.targets.json" "${EPH_REPO}/metadata/targets.json"
+
+  # 1. Normal re-sign succeeds and passes release-verifier + freshness check.
+  "${SCRIPT_DIR}/resign-staging.sh" \
+    --staging-dir "$EPH_REPO" \
+    --out-dir "${TMP_DIR}/out-fresh" \
+    --dataplane-dir "$DATAPLANE_DIR" \
+    --online-key "${KEYS_DIR}/online.pem" \
+    --live-feed-url "" \
+    --snapshot-expires-days 30 \
+    --timestamp-expires-days 7
+
+  # 2. Short-expiry metadata (2 days < 3-day / 72h alarm threshold) MUST trip the freshness alarm.
+  cp -R "${TMP_DIR}/out-fresh/staging" "${TMP_DIR}/short-expiry"
+  "$CLI_BIN" sign timestamp \
+    --repo "${TMP_DIR}/short-expiry" \
+    --key "file:${KEYS_DIR}/online.pem" \
+    --expires-days 2 >/dev/null
+
+  if "${SCRIPT_DIR}/check-feed-freshness.sh" --feed-dir "${TMP_DIR}/short-expiry" --min-hours 72 >/dev/null 2>&1; then
+    echo "ERROR: short-expiry timestamp (2d) failed to trip 72h freshness alarm" >&2
+    exit 1
+  fi
+  echo "OK: 2-day timestamp tripped 72h freshness alarm as expected"
+fi

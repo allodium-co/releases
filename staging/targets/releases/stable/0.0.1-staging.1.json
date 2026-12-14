@@ -1,0 +1,28 @@
+{
+  "schema": 1,
+  "version": "0.0.1-staging.1",
+  "sequence": 1,
+  "channel": "stable",
+  "kind": "feature",
+  "summary": "Initial staging bootstrap manifest for U1 release-trust verification",
+  "source": {
+    "repo": "allodium-co/dataplane",
+    "tag": "v0.2.0",
+    "commit": "b282a3303f172505dbaa0cde45951b155a69fca2"
+  },
+  "requires": {
+    "updater": 1
+  },
+  "components": [
+    {
+      "name": "compute",
+      "module": "base",
+      "namespace": "compute",
+      "chart": {
+        "name": "allodium-dataplane-compute",
+        "version": "0.0.1-staging.1",
+        "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000001"
+      }
+    }
+  ]
+}

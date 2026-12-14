@@ -1,0 +1,181 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Assemble the GitHub Pages staging feed artifact by combining committed
+# root/targets/revocations/holds/manifests with freshly signed snapshot and
+# timestamp metadata. Never creates git commits.
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+
+STAGING_DIR="${REPO_ROOT}/staging"
+OUT_DIR=""
+DATAPLANE_DIR=""
+ONLINE_KEY=""
+LIVE_FEED_URL="https://allodium-co.github.io/releases/staging"
+SNAPSHOT_EXPIRES_DAYS=30
+TIMESTAMP_EXPIRES_DAYS=7
+MIN_FRESHNESS_HOURS=72
+ALLOW_INITIAL_404=1
+
+usage() {
+  cat <<'EOF' >&2
+usage: resign-staging.sh --out-dir <dir> --dataplane-dir <dir> --online-key <pem> [options]
+  --staging-dir <dir>             source staging TUF directory (default: <repo>/staging)
+  --live-feed-url <url>           live Pages feed URL to preserve monotonic versions (empty disables fetch)
+  --snapshot-expires-days <n>     snapshot expiry in days (default: 30)
+  --timestamp-expires-days <n>    timestamp expiry in days (default: 7)
+  --min-freshness-hours <n>       freshness assertion threshold in hours (default: 72)
+  --require-existing-live         fail if live feed returns 404
+EOF
+  exit 2
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --staging-dir) STAGING_DIR="$2"; shift 2 ;;
+    --out-dir) OUT_DIR="$2"; shift 2 ;;
+    --dataplane-dir) DATAPLANE_DIR="$2"; shift 2 ;;
+    --online-key) ONLINE_KEY="$2"; shift 2 ;;
+    --live-feed-url) LIVE_FEED_URL="${2%/}"; shift 2 ;;
+    --snapshot-expires-days) SNAPSHOT_EXPIRES_DAYS="$2"; shift 2 ;;
+    --timestamp-expires-days) TIMESTAMP_EXPIRES_DAYS="$2"; shift 2 ;;
+    --min-freshness-hours) MIN_FRESHNESS_HOURS="$2"; shift 2 ;;
+    --require-existing-live) ALLOW_INITIAL_404=0; shift 1 ;;
+    -h|--help) usage ;;
+    *) echo "unknown argument: $1" >&2; usage ;;
+  esac
+done
+
+if [[ -z "$OUT_DIR" || -z "$DATAPLANE_DIR" || -z "$ONLINE_KEY" ]]; then
+  usage
+fi
+
+WORK_TMP="$(mktemp -d)"
+VERIFY_TMP=""
+cleanup() {
+  rm -rf "$WORK_TMP" "${VERIFY_TMP:-}"
+}
+trap cleanup EXIT
+
+CLI_BIN="${WORK_TMP}/allodium-release"
+VERIFIER_BIN="${WORK_TMP}/release-verifier"
+
+echo "==> Building allodium-release and release-verifier from ${DATAPLANE_DIR}"
+(
+  cd "$DATAPLANE_DIR"
+  CGO_ENABLED=0 go build -o "$CLI_BIN" ./cmd/allodium-release
+  CGO_ENABLED=0 go build -o "$VERIFIER_BIN" ./cmd/release-verifier
+)
+
+rm -rf "$OUT_DIR"
+mkdir -p "${OUT_DIR}/staging"
+cp -R "${STAGING_DIR}/." "${OUT_DIR}/staging/"
+rm -f "${OUT_DIR}/staging/metadata/timestamp.json" \
+      "${OUT_DIR}/staging/metadata/snapshot.json" \
+      "${OUT_DIR}/staging/metadata/"*.snapshot.json
+
+# Disable Jekyll so GitHub Pages serves static JSON and hashed filenames verbatim.
+touch "${OUT_DIR}/.nojekyll"
+cat > "${OUT_DIR}/index.html" <<'EOF'
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Allodium Release Metadata</title></head>
+<body>
+  <h1>Allodium Release Metadata</h1>
+  <p>Public TUF release metadata feed for Allodium data planes.</p>
+  <ul>
+    <li>Staging feed: <code>/releases/staging/metadata/timestamp.json</code></li>
+    <li>Production feed: reserved until key ceremony</li>
+  </ul>
+</body>
+</html>
+EOF
+
+PREV_FEED_DIR=""
+OLD_SNAP_VER=""
+
+if [[ -n "$LIVE_FEED_URL" ]]; then
+  echo "==> Checking live feed ${LIVE_FEED_URL}/metadata/timestamp.json for monotonic version seeding"
+  HTTP_CODE="$(curl -sS -o "${WORK_TMP}/live-timestamp.json" -w '%{http_code}' --max-time 20 "${LIVE_FEED_URL}/metadata/timestamp.json")"
+  if [[ "$HTTP_CODE" == "200" ]]; then
+    LIVE_TS_VER="$(jq -r '.signed.version // empty' "${WORK_TMP}/live-timestamp.json")"
+    OLD_SNAP_VER="$(jq -r '.signed.meta["snapshot.json"].version // empty' "${WORK_TMP}/live-timestamp.json")"
+    if [[ -z "$LIVE_TS_VER" || -z "$OLD_SNAP_VER" ]]; then
+      echo "ERROR: live timestamp.json is malformed" >&2
+      exit 1
+    fi
+    echo "    Found live timestamp v${LIVE_TS_VER}, snapshot v${OLD_SNAP_VER}"
+    curl -fsSL --max-time 20 -o "${WORK_TMP}/live-snapshot.json" "${LIVE_FEED_URL}/metadata/${OLD_SNAP_VER}.snapshot.json"
+
+    cp "${WORK_TMP}/live-timestamp.json" "${OUT_DIR}/staging/metadata/timestamp.json"
+    cp "${WORK_TMP}/live-snapshot.json" "${OUT_DIR}/staging/metadata/${OLD_SNAP_VER}.snapshot.json"
+
+    # Snapshot the currently live feed into PREV_FEED_DIR if its snapshot references
+    # a targets version present in our committed staging tree, so we can prove
+    # stateful upgrade compatibility with releasetrust.Verify.
+    LIVE_TARGETS_VER="$(jq -r '.signed.meta["targets.json"].version // empty' "${WORK_TMP}/live-snapshot.json")"
+    if [[ -n "$LIVE_TARGETS_VER" && -f "${OUT_DIR}/staging/metadata/${LIVE_TARGETS_VER}.targets.json" ]]; then
+      PREV_FEED_DIR="${WORK_TMP}/prev-feed"
+      mkdir -p "$PREV_FEED_DIR"
+      cp -R "${OUT_DIR}/staging/." "${PREV_FEED_DIR}/"
+    fi
+  elif [[ "$HTTP_CODE" == "404" && "$ALLOW_INITIAL_404" == "1" ]]; then
+    echo "    Live feed returned HTTP 404 (initial publish); starting snapshot/timestamp at v1"
+  else
+    echo "ERROR: failed to fetch live timestamp.json (HTTP ${HTTP_CODE}); refusing to reset version counter" >&2
+    exit 1
+  fi
+fi
+
+echo "==> Signing snapshot (${SNAPSHOT_EXPIRES_DAYS}d) and timestamp (${TIMESTAMP_EXPIRES_DAYS}d)"
+"$CLI_BIN" sign snapshot \
+  --repo "${OUT_DIR}/staging" \
+  --key "file:${ONLINE_KEY}" \
+  --expires-days "$SNAPSHOT_EXPIRES_DAYS"
+
+"$CLI_BIN" sign timestamp \
+  --repo "${OUT_DIR}/staging" \
+  --key "file:${ONLINE_KEY}" \
+  --expires-days "$TIMESTAMP_EXPIRES_DAYS"
+
+NEW_SNAP_VER="$(jq -r '.signed.meta["snapshot.json"].version' "${OUT_DIR}/staging/metadata/timestamp.json")"
+if [[ -n "$OLD_SNAP_VER" && "$OLD_SNAP_VER" != "$NEW_SNAP_VER" ]]; then
+  rm -f "${OUT_DIR}/staging/metadata/${OLD_SNAP_VER}.snapshot.json"
+fi
+
+echo "==> Verifying assembled staging feed with allodium-release verify"
+"$CLI_BIN" verify \
+  --repo "${OUT_DIR}/staging" \
+  --pinned-root "${OUT_DIR}/staging/metadata/1.root.json" \
+  --min-sequence 1
+
+echo "==> Verifying assembled staging feed with release-verifier verify (releasetrust.Verify)"
+"$VERIFIER_BIN" verify \
+  --feed-dir "${OUT_DIR}/staging" \
+  --pinned-root "${OUT_DIR}/staging/metadata/1.root.json" \
+  --channel stable \
+  --min-sequence 1 \
+  --output json
+
+if [[ -n "$PREV_FEED_DIR" ]]; then
+  echo "==> Verifying stateful upgrade from previous live feed (snapshot v${OLD_SNAP_VER} -> v${NEW_SNAP_VER})"
+  VERIFY_TMP="$(mktemp -d "${DATAPLANE_DIR}/.verify_upgrade.XXXXXX")"
+  cp "${SCRIPT_DIR}/verify_committed.go" "${VERIFY_TMP}/main.go"
+  (
+    cd "$DATAPLANE_DIR"
+    go run "./$(basename "$VERIFY_TMP")" \
+      -verify-stateful-upgrade \
+      -prev-dir "$PREV_FEED_DIR" \
+      -next-dir "${OUT_DIR}/staging" \
+      -pinned-root "${OUT_DIR}/staging/metadata/1.root.json"
+  )
+  rm -rf "$VERIFY_TMP"
+fi
+
+echo "==> Verifying assembled feed freshness (>= ${MIN_FRESHNESS_HOURS}h remaining)"
+"${SCRIPT_DIR}/check-feed-freshness.sh" \
+  --feed-dir "${OUT_DIR}/staging" \
+  --min-hours "$MIN_FRESHNESS_HOURS"
+
+echo "==> Staging feed artifact ready at ${OUT_DIR}"

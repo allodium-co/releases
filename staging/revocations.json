@@ -1,0 +1,18 @@
+{
+  "signed": {
+    "schema": 1,
+    "version": 2,
+    "expires": "2027-06-12T08:00:26Z",
+    "revoked": []
+  },
+  "signatures": [
+    {
+      "keyid": "7057da52874db3de851b56a3b5f6e1ed0b38e54b5f0cd408bafeb51a8883a7d6",
+      "sig": "304402202a65780c88daa3f9765cd3c2c4187802e3e1064c2e417dfd791b189b2fe3701602204381d94e29416e242fa8ee89087c8c0e87bdbc02d27d0589d5bcfab30c08801c"
+    },
+    {
+      "keyid": "6230c7c228741432e26e203ec47833f1d5a1f2c79a185786cf96427ba05d24f7",
+      "sig": "3046022100bd6558f30790a4f42db2cc92801103306b0411a1265a3dab4696fa8a9c21b306022100bf5545b5dafa5e5ed3e3fd82242fdd00f0104962b97b034940439ece0d8d6f00"
+    }
+  ]
+}
