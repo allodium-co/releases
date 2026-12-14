@@ -1,0 +1,103 @@
+{
+	"signatures": [
+		{
+			"keyid": "7057da52874db3de851b56a3b5f6e1ed0b38e54b5f0cd408bafeb51a8883a7d6",
+			"sig": "3045022100c8fb5165088691af01473bbbeb9fdbc1c2b3ee77c02ee10ed04f15600c48133b022010dd96cfe70419d0a2715a415741db5e4804c53eaf8904f108f2298d82e36c42"
+		},
+		{
+			"keyid": "6230c7c228741432e26e203ec47833f1d5a1f2c79a185786cf96427ba05d24f7",
+			"sig": "304502205fb445bac1ed489ff69f4419718e9da74eb75ade30996ee01e973d785ac7231d022100ee37b2092ed1ca6e94502d13d9db643db32a42b04a6b538aa6c386383f1a18e6"
+		}
+	],
+	"signed": {
+		"_type": "root",
+		"consistent_snapshot": true,
+		"expires": "2027-12-14T08:00:26Z",
+		"keys": {
+			"4c1ae5ce764d02f6bfa1369323f5ce9639ac24b093dff1e80fca1ba63048c3bb": {
+				"keytype": "ecdsa",
+				"keyval": {
+					"public": "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE+BMJn5YrrPkjlNDOYbH2lgHM/P5E\nWeZnTNgEZ6zRomQzUgUvO5/GTzbd6sBlvB8STb6cnZ9CvK2/3C55nfiscQ==\n-----END PUBLIC KEY-----\n"
+				},
+				"scheme": "ecdsa-sha2-nistp256"
+			},
+			"6230c7c228741432e26e203ec47833f1d5a1f2c79a185786cf96427ba05d24f7": {
+				"keytype": "ecdsa",
+				"keyval": {
+					"public": "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEr8HIP00RXjWMSU0MzXMPpFu/kKZZ\nV+eeK5lquf1okXwEOtW+xe8n2yJ6z5vKzrODEg7zr7J+SHY4Ws5XRjgBUQ==\n-----END PUBLIC KEY-----\n"
+				},
+				"scheme": "ecdsa-sha2-nistp256"
+			},
+			"7057da52874db3de851b56a3b5f6e1ed0b38e54b5f0cd408bafeb51a8883a7d6": {
+				"keytype": "ecdsa",
+				"keyval": {
+					"public": "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEV08XFeu/ijfwB5GZgM5v4LD7Zkh+\nqGuE9IUTj7Eh870YtdVLVp8l55ER8DgSOy6P51zVajSaIdQ/fU2XMvS+1w==\n-----END PUBLIC KEY-----\n"
+				},
+				"scheme": "ecdsa-sha2-nistp256"
+			},
+			"9d6e855b91c92f5bfab2bb865c3224690bf37ed00be07c68895937af5626db73": {
+				"keytype": "ecdsa",
+				"keyval": {
+					"public": "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEfQgQs27b3T8gi2UbptkyLx7M20I8\nvc3Xq8WoT4BCgvz8p+rGpEbv85fDh/PfMdsT/NTiUsjwZYu7ItERwzavcQ==\n-----END PUBLIC KEY-----\n"
+				},
+				"scheme": "ecdsa-sha2-nistp256"
+			},
+			"de12c098c8346c4ba8fe9dee460d51622cb5ae2b6e18c0da45b996f1345cff8d": {
+				"keytype": "ecdsa",
+				"keyval": {
+					"public": "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEyPV+VqDN/5ZRLCvFoq62xojdzdJs\n4PFtndkVgrB7b4rwW6a5qZP3nLCbaNyWhINP20LA/aBqDR5+i4N3AeVOEA==\n-----END PUBLIC KEY-----\n"
+				},
+				"scheme": "ecdsa-sha2-nistp256"
+			},
+			"e736acc3fb69535e3571c44fb95afd72074ddf5588989240b9a21e0de7d83481": {
+				"keytype": "ecdsa",
+				"keyval": {
+					"public": "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEeB/FiCqNQRXWDC3zqNrTsgW8vYdb\n49/EgKY816YSh3x4qw4tq8GJDYEa7yPu18FQcZpi7FSFQaKcNXxXPkarrg==\n-----END PUBLIC KEY-----\n"
+				},
+				"scheme": "ecdsa-sha2-nistp256"
+			},
+			"ec417e7204342a6663e0b728b31c3baaf4bd122d27047586c2d050518afadf78": {
+				"keytype": "ecdsa",
+				"keyval": {
+					"public": "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEREWxiT0wvuFDPnN4e6ZH9s8RKovt\nN6xNagdYhss9AgMrTEicWNzoHHDPn3EgE8j9onBD5G7hZ9TDG2zIM158rA==\n-----END PUBLIC KEY-----\n"
+				},
+				"scheme": "ecdsa-sha2-nistp256"
+			}
+		},
+		"roles": {
+			"root": {
+				"keyids": [
+					"7057da52874db3de851b56a3b5f6e1ed0b38e54b5f0cd408bafeb51a8883a7d6",
+					"6230c7c228741432e26e203ec47833f1d5a1f2c79a185786cf96427ba05d24f7",
+					"9d6e855b91c92f5bfab2bb865c3224690bf37ed00be07c68895937af5626db73"
+				],
+				"threshold": 2
+			},
+			"snapshot": {
+				"keyids": [
+					"de12c098c8346c4ba8fe9dee460d51622cb5ae2b6e18c0da45b996f1345cff8d"
+				],
+				"threshold": 1
+			},
+			"targets": {
+				"keyids": [
+					"ec417e7204342a6663e0b728b31c3baaf4bd122d27047586c2d050518afadf78",
+					"e736acc3fb69535e3571c44fb95afd72074ddf5588989240b9a21e0de7d83481",
+					"4c1ae5ce764d02f6bfa1369323f5ce9639ac24b093dff1e80fca1ba63048c3bb"
+				],
+				"threshold": 2
+			},
+			"timestamp": {
+				"keyids": [
+					"de12c098c8346c4ba8fe9dee460d51622cb5ae2b6e18c0da45b996f1345cff8d"
+				],
+				"threshold": 1
+			}
+		},
+		"spec_version": "1.0.37",
+		"version": 1,
+		"x-allodium-sigsum": {
+			"mode": "warn"
+		}
+	}
+}

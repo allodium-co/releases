@@ -1,3 +1,114 @@
 # releases
 
-Signed release metadata for Allodium data planes: the feed installed verifiers poll.
+Signed TUF release metadata for Allodium data planes: the public feed installed
+verifiers poll. Every committed signing change (`root`, `targets`,
+`revocations.json`, `holds/`) goes through a reviewed pull request so anyone
+can audit the full trust chain.
+
+## Repository layout
+
+- [`staging/`](staging/) — staging TUF repository, signed under a staging root
+  (software keys, not production YubiKeys).
+  - Live feed URL: `https://allodium-co.github.io/releases/staging`
+- [`production/`](production/) — Reserved and empty until the production key
+  ceremony (2-of-3 offline hardware tokens for root/targets; online keys in a
+  Swedish key service).
+
+## Publishing model (no commits per re-sign)
+
+Offline-signed metadata (`root`, `targets`, `revocations.json`, `holds/`, and
+release manifests under `targets/`) is committed and reviewed on `main`.
+
+Online metadata (`snapshot` and `timestamp`) is **never committed** to git.
+`.github/workflows/resign-staging.yml` runs on a daily schedule (and on merges
+to `main` touching `staging/` or via `workflow_dispatch`), fetches the live
+`timestamp.json` and recent `<N>.snapshot.json` files (cache-busted) to
+preserve strict TUF version monotonicity, fails closed on HTTP 404 unless an
+explicit `initial_publish=true` bootstrap dispatch is requested, re-signs
+`snapshot` and `timestamp` with the `STAGING_ONLINE_SIGNING_KEY` secret in the
+`main`-only `staging-signing` environment, verifies the complete assembled feed
+with `allodium-release verify` and `release-verifier verify`
+(`releasetrust.Verify`) including a stateful upgrade check (with outage
+recovery if the live feed already expired), retains the previous 1–2 snapshot
+files across CDN cache transitions, and deploys the static artifact directly to
+GitHub Pages.
+
+## Expiry windows
+
+| Role | Signed by | Expiry | Refresh cadence |
+| --- | --- | --- | --- |
+| `root` (`metadata/<N>.root.json`) | 2-of-3 offline root keys | 365 days | Annual |
+| `targets` (`metadata/<N>.targets.json`) | 2-of-3 offline targets keys | 180 days | Each release (or <= 180 days) |
+| `revocations.json` | 2-of-3 offline root keys | 180 days (staging; CLI default 30 days) | On revocation or prior to expiry |
+| `holds/<sha256>.json` | 1-of-N root or targets key | 7 days | Temporary soak hold only |
+| `snapshot` (`metadata/<N>.snapshot.json`) | 1-of-1 online key | 30 days | Daily |
+| `timestamp` (`metadata/timestamp.json`) | 1-of-1 online key | 7 days | Daily |
+
+## Expiry alarm (independent from re-signing)
+
+The expiry alarm intentionally does **not** run inside the re-signing workflow:
+if the re-signing workflow stops running (for example due to a misconfiguration,
+expired secret, or GitHub's idle-repo disablement), an alarm inside the same
+workflow would go silent too.
+
+- **Staging alarm:** the external nightly e2e verifier journey (running outside
+  this repository) checks the published staging feed with
+  [`scripts/check-feed-freshness.sh`](scripts/check-feed-freshness.sh),
+  asserting at least **72 hours (3 days)** remaining on online roles
+  (`timestamp.json`, `<N>.snapshot.json`) and **14 days** remaining on offline
+  roles (`<N>.targets.json`, `revocations.json`, `<N>.root.json`). With a
+  7-day timestamp re-signed daily, 4 consecutive missed runs trip the alarm
+  while leaving 3 full days to recover before verifiers report the feed stale.
+
+## Idle public repository behavior (60-day rule)
+
+GitHub automatically disables scheduled (`schedule:`) workflows in a public
+repository when there has been no repository activity for **60 days**, placing
+the workflow in the `disabled_inactivity` state.
+
+- **Source:** GitHub Docs, *Disable and enable workflows*:
+  <https://docs.github.com/en/actions/how-tos/manage-workflow-runs/disable-and-enable-workflows>
+  ("In a public repository, scheduled workflows are automatically disabled when
+  no repository activity has occurred in 60 days.")
+- **Important:** While a workflow is in `disabled_inactivity`, `workflow_dispatch`
+  also fails until the workflow is re-enabled.
+- **Detection:** The external nightly freshness alarm runs outside this
+  repository and alerts 3 days before `timestamp.json` expires if scheduled
+  re-signing stops.
+- **Mitigation without per-re-sign commits:**
+  1. Re-enabling a workflow via the GitHub REST API is **idempotent** and makes
+     **zero git commits**:
+     ```bash
+     gh workflow enable resign-staging.yml -R allodium-co/releases
+     ```
+     The external nightly runner can either check the workflow's `state` for
+     `disabled_inactivity` via the GitHub API or run `gh workflow enable` each
+     night (and if recovery is needed after disablement, enable first and then
+     run `gh workflow run resign-staging.yml -R allodium-co/releases`).
+  2. Before production updates apply releases automatically, the production
+     online signer moves off GitHub Actions to a Swedish key service and
+     control-plane scheduler, removing GitHub's 60-day schedule constraint from
+     the production path.
+
+## Egress CIDRs for NetworkPolicy
+
+Data-plane `NetworkPolicy` rules match CIDRs only (`updater_feed_cidrs` in
+`allodium-co/dataplane`). GitHub Pages publishes its serving IP ranges at
+`https://api.github.com/meta` under the `pages` key.
+
+- The reviewed staging CIDR list is tracked in
+  [`staging/egress-cidrs.json`](staging/egress-cidrs.json).
+- **Keeping CIDRs current:** a dedicated `check-egress-cidrs` job in
+  `.github/workflows/resign-staging.yml` compares the sorted `pages` CIDR array
+  from `https://api.github.com/meta` against `staging/egress-cidrs.json` on
+  every daily run and fails visibly on drift without blocking the Pages deploy.
+  Operators review the diff and update `staging/egress-cidrs.json` plus cluster
+  `updater_feed_cidrs` Terraform inputs via pull request — egress policies are
+  never mutated without review.
+
+## Branch protection and signing reviews
+
+`main` is protected against direct pushes and force pushes, requires the
+`Verify staging metadata` PR status check, and requires review from
+[`.github/CODEOWNERS`](.github/CODEOWNERS) with `enforce_admins: true` so no
+single actor can bypass review once the second signer is added.

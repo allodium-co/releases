@@ -1,0 +1,4 @@
+# Require review from release signers on all changes.
+# Add the second signer alongside @bomfricketick before enforcing
+# require_code_owner_reviews + enforce_admins on main.
+* @bomfricketick
