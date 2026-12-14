@@ -49,10 +49,10 @@ Because pull requests on `main` normally require a code-owner review, holds
 publish from a dedicated orphan `holds` branch so either signer can land a hold
 immediately without opening a pull request or waiting for the other signer:
 
-- **Who can push:** relies on a branch ruleset on `holds` (configured outside
-  the repository) that restricts pushes to the two release signers, requires
-  signed commits, and blocks force-pushes and deletion, with no pull-request
-  or second-reviewer requirement.
+- **Who can push:** relies on branch protection on `holds` (configured outside
+  the repository) that restricts pushes to the two release signers and blocks
+  force-pushes and deletion, with no pull-request or second-reviewer
+  requirement; the hold file's own key signature is the authority.
 - **What may live on `holds`:** only `<env>/holds/<sha256>.json` files and an
   unmodified copy of `.github/workflows/holds-publish.yml`. On pushes to
   `holds`, any file outside `<env>/holds/` (such as `targets`, `root`,
@@ -109,10 +109,10 @@ allodium-release hold \
   --reason "<why the release is held>" \
   --key <root-or-targets-key-spec>
 
-# 2. Switch to the holds branch (carries the untracked hold file across), commit signed, and push.
+# 2. Switch to the holds branch (carries the untracked hold file across), commit, and push.
 git checkout holds
 git add staging/holds/<manifest-sha256>.json
-git commit -S -m "hold(staging): hold <version>"
+git commit -m "hold(staging): hold <version>"
 git push origin holds
 ```
 
@@ -234,5 +234,5 @@ configured in GitHub repository settings outside this repository:
   no GitHub setting can grant that.
 - **`holds`:** an orphan branch containing only
   `.github/workflows/holds-publish.yml` (plus active `<env>/holds/<sha256>.json`
-  files). Only the two release signers may push; signed commits are required,
-  and force-push and deletion are blocked.
+  files). Pushes are restricted to the two release signers, force-push and
+  deletion are blocked, and the hold's own key signature is the authority.
