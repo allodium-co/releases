@@ -1,0 +1,8 @@
+{
+  "schema": 1,
+  "digest": "sha256:b11b8fed723909e71a78709a50768d5a9387ac9114a508807bfdbfa1a3392c00",
+  "hold_sha256": [
+    "sha256:c7e3fd45b7c7d57fda6dcf2323522241efd5b8d14c9f452be25e8708f83ccb82"
+  ],
+  "reason": "Lift the live test hold on 0.0.1-staging.3 that exercised the single-signer hold path."
+}
