@@ -79,7 +79,7 @@ VERIFY_TMP="$(mktemp -d "${DATAPLANE_DIR}/.verify_committed.XXXXXX")"
 cp "${SCRIPT_DIR}/verify_committed.go" "${VERIFY_TMP}/main.go"
 (
   cd "$DATAPLANE_DIR"
-  go run "./$(basename "$VERIFY_TMP")" \
+  CGO_ENABLED=0 go run "./$(basename "$VERIFY_TMP")" \
     -repo "${REPO_ROOT}/staging" \
     -channel stable \
     -min-sequence 1
@@ -207,7 +207,7 @@ func main() {
 		if err := os.WriteFile(os.Args[2], out, 0o600); err != nil {
 			panic(err)
 		}
-	case "sign-raw-hold":
+	case "sign-raw-hold", "sign-expired-hold":
 		// Args: <out-path> <digest> <reason> <key-pem>
 		s := loadSigner(os.Args[5])
 		pub, err := s.PublicKey()
@@ -223,12 +223,18 @@ func main() {
 			panic(err)
 		}
 		now := time.Now().UTC().Truncate(time.Second)
+		issuedAt := now
+		expiresAt := now.Add(7 * 24 * time.Hour)
+		if mode == "sign-expired-hold" {
+			issuedAt = now.Add(-8 * 24 * time.Hour)
+			expiresAt = now.Add(-24 * time.Hour)
+		}
 		signed := map[string]any{
 			"schema":    1,
 			"digest":    os.Args[3],
 			"reason":    os.Args[4],
-			"issued_at": now.Format(time.RFC3339),
-			"expires":   now.Add(7 * 24 * time.Hour).Format(time.RFC3339),
+			"issued_at": issuedAt.Format(time.RFC3339),
+			"expires":   expiresAt.Format(time.RFC3339),
 		}
 		payload, err := cjson.EncodeCanonical(signed)
 		if err != nil {
@@ -426,7 +432,7 @@ GOEOF
   cp "${SCRIPT_DIR}/verify_committed.go" "${VERIFY_TMP}/main.go"
   (
     cd "$DATAPLANE_DIR"
-    go run "./$(basename "$VERIFY_TMP")" \
+    CGO_ENABLED=0 go run "./$(basename "$VERIFY_TMP")" \
       -verify-release-held "${TMP_DIR}/out-held/staging" \
       -pinned-root "${TMP_DIR}/out-held/staging/metadata/1.root.json" \
       -channel stable \
@@ -601,4 +607,52 @@ GOEOF
     fi
   done
   echo "OK: holds branch refused targets, root, revocations.json, modified workflow, symlink, and uninitialized production/holds"
+
+  # 13. Expired holds: unknown-key expired hold MUST be refused; valid-key expired hold
+  #     MUST pass validation without being copied into active staging holds.
+  EPH_HOLDS_EXP_UNKNOWN="${TMP_DIR}/holds-expired-unknown"
+  mkdir -p "${EPH_HOLDS_EXP_UNKNOWN}/.github/workflows" "${EPH_HOLDS_EXP_UNKNOWN}/staging/holds"
+  cp "${REPO_ROOT}/.github/workflows/holds-publish.yml" "${EPH_HOLDS_EXP_UNKNOWN}/.github/workflows/holds-publish.yml"
+  (
+    cd "$DATAPLANE_DIR"
+    go run "${TMP_DIR}/sign_targets.go" \
+      sign-expired-hold \
+      "${EPH_HOLDS_EXP_UNKNOWN}/staging/holds/${LATEST_HEX}.json" \
+      "$LATEST_DIGEST" \
+      "expired unauthorized hold" \
+      "${KEYS_DIR}/unknown.pem"
+  )
+  if "${SCRIPT_DIR}/verify-holds.sh" \
+    --holds-dir "$EPH_HOLDS_EXP_UNKNOWN" \
+    --main-dir "$REPO_ROOT" \
+    --staging-dir "$EPH_REPO" \
+    --dataplane-dir "$DATAPLANE_DIR" >/dev/null 2>&1; then
+    echo "ERROR: expired hold signed by unknown key must be refused" >&2
+    exit 1
+  fi
+
+  EPH_HOLDS_EXP_VALID="${TMP_DIR}/holds-expired-valid"
+  mkdir -p "${EPH_HOLDS_EXP_VALID}/.github/workflows" "${EPH_HOLDS_EXP_VALID}/staging/holds"
+  cp "${REPO_ROOT}/.github/workflows/holds-publish.yml" "${EPH_HOLDS_EXP_VALID}/.github/workflows/holds-publish.yml"
+  (
+    cd "$DATAPLANE_DIR"
+    go run "${TMP_DIR}/sign_targets.go" \
+      sign-expired-hold \
+      "${EPH_HOLDS_EXP_VALID}/staging/holds/${LATEST_HEX}.json" \
+      "$LATEST_DIGEST" \
+      "expired valid hold" \
+      "${KEYS_DIR}/t1.pem"
+  )
+  EXP_ACTIVE_OUT="${TMP_DIR}/expired-active-out"
+  "${SCRIPT_DIR}/verify-holds.sh" \
+    --holds-dir "$EPH_HOLDS_EXP_VALID" \
+    --main-dir "$REPO_ROOT" \
+    --staging-dir "$EPH_REPO" \
+    --dataplane-dir "$DATAPLANE_DIR" \
+    --out-active-staging-holds "$EXP_ACTIVE_OUT"
+  if find "$EXP_ACTIVE_OUT" -maxdepth 1 -type f -name '*.json' | grep -q .; then
+    echo "ERROR: expired valid hold must not be copied into active staging holds" >&2
+    exit 1
+  fi
+  echo "OK: expired unknown-key hold refused; expired valid-key hold verified without publishing"
 fi

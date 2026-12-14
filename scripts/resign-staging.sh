@@ -285,7 +285,7 @@ if [[ -n "$PREV_FEED_DIR" ]]; then
   cp "${SCRIPT_DIR}/verify_committed.go" "${VERIFY_TMP}/main.go"
   (
     cd "$DATAPLANE_DIR"
-    go run "./$(basename "$VERIFY_TMP")" \
+    CGO_ENABLED=0 go run "./$(basename "$VERIFY_TMP")" \
       -verify-stateful-upgrade \
       -prev-dir "$PREV_FEED_DIR" \
       -next-dir "${OUT_DIR}/staging" \

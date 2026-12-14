@@ -20,12 +20,13 @@ import (
 	"time"
 
 	"github.com/allodium-co/contract/release"
-	"github.com/allodium-co/dataplane/internal/releasecli"
 	"github.com/allodium-co/dataplane/internal/releasetrust"
 	"github.com/allodium-co/dataplane/internal/releaseverifier"
 	"github.com/theupdateframework/go-tuf/v2/metadata"
 	"github.com/theupdateframework/go-tuf/v2/metadata/trustedmetadata"
 )
+
+const maxHoldFileBytes = 64 * 1024
 
 var holdRelPathRe = regexp.MustCompile(`^(staging|production)/holds/([0-9a-f]{64})\.json$`)
 
@@ -382,24 +383,48 @@ func verifyHolds(repoDir string, root *metadata.Metadata[metadata.RootType], now
 	return nil
 }
 
+func holdAllowedKeyIDs(root *metadata.Metadata[metadata.RootType]) []string {
+	var ids []string
+	for _, roleName := range []string{metadata.TARGETS, metadata.ROOT} {
+		role := root.Signed.Roles[roleName]
+		if role == nil {
+			continue
+		}
+		for _, id := range role.KeyIDs {
+			if !slices.Contains(ids, id) {
+				ids = append(ids, id)
+			}
+		}
+	}
+	return ids
+}
+
 func verifySignedHoldFile(filename string, raw []byte, root *metadata.Metadata[metadata.RootType], now time.Time) (bool, error) {
-	env, err := releasecli.ParseHoldEnvelope(raw)
+	env, err := releasetrust.ParseSignedEnvelope(raw)
+	if err != nil {
+		return false, fmt.Errorf("parse hold envelope %s: %w", filename, err)
+	}
+	hold, err := releasetrust.ParseHold(env.Signed)
 	if err != nil {
 		return false, fmt.Errorf("parse hold %s: %w", filename, err)
 	}
-	expectedPath, err := releasetrust.HoldPath(env.Signed.Digest)
+	expectedPath, err := releasetrust.HoldPath(hold.Digest)
 	if err != nil {
 		return false, fmt.Errorf("hold %s digest: %w", filename, err)
 	}
 	if filepath.Base(expectedPath) != filename {
-		return false, fmt.Errorf("hold filename %q does not match digest %s", filename, env.Signed.Digest)
+		return false, fmt.Errorf("hold filename %q does not match digest %s", filename, hold.Digest)
 	}
-	if err := releasecli.VerifyHoldEnvelope(env, &root.Signed); err != nil {
+	allowed := holdAllowedKeyIDs(root)
+	if err := releasetrust.VerifyEnvelopeSignatures(env.Signed, env.Signatures, root.Signed.Keys, allowed, 1); err != nil {
 		return false, fmt.Errorf("verify hold %s signature: %w", filename, err)
 	}
-	active := env.Signed.IsActive(now)
+	active, err := hold.IsActive(now)
+	if err != nil {
+		return false, fmt.Errorf("hold %s active check: %w", filename, err)
+	}
 	if active {
-		if _, ok := releasetrust.VerifyHold(raw, env.Signed.Digest, root, now); !ok {
+		if _, ok := releasetrust.VerifyHold(raw, hold.Digest, root, now); !ok {
 			return false, fmt.Errorf("hold %s failed releasetrust.VerifyHold check", filename)
 		}
 	}
@@ -476,6 +501,13 @@ func verifyHoldsBranch(holdsDir, mainDir, stagingDirOverride, allowedTriggerWork
 		}
 		if !d.Type().IsRegular() {
 			return fmt.Errorf("non-regular file refused on holds branch: %s", rel)
+		}
+		info, err := d.Info()
+		if err != nil {
+			return fmt.Errorf("stat %s on holds branch: %w", rel, err)
+		}
+		if info.Size() > maxHoldFileBytes {
+			return fmt.Errorf("file %s on holds branch exceeds %d-byte limit (got %d)", rel, maxHoldFileBytes, info.Size())
 		}
 
 		if allowedTrigger != "" && rel == allowedTrigger {

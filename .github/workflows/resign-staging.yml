@@ -33,7 +33,7 @@ concurrency:
 jobs:
   validate-holds:
     name: Validate holds branch
-    if: ${{ github.event_name != 'workflow_run' || (github.event.workflow_run.head_branch == 'holds' && github.event.workflow_run.head_repository.full_name == github.repository) }}
+    if: ${{ github.event_name != 'workflow_run' || (github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_branch == 'holds' && github.event.workflow_run.head_repository.full_name == github.repository) }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -44,23 +44,19 @@ jobs:
         id: resolve-holds
         env:
           EVENT_NAME: ${{ github.event_name }}
-          WORKFLOW_RUN_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
           set -euo pipefail
-          HOLDS_SHA=""
-          if [[ "${EVENT_NAME}" == "workflow_run" ]]; then
-            if [[ -z "${WORKFLOW_RUN_HEAD_SHA}" ]]; then
-              echo "::error::workflow_run event missing head_sha for holds branch"
-              exit 1
-            fi
-            HOLDS_SHA="${WORKFLOW_RUN_HEAD_SHA}"
-          else
-            LS_OUT="$(git ls-remote --heads "https://github.com/${GITHUB_REPOSITORY}.git" refs/heads/holds)"
-            if [[ -n "${LS_OUT}" ]]; then
-              HOLDS_SHA="$(printf '%s\n' "${LS_OUT}" | awk '{print $1}')"
-            else
-              echo "Remote branch 'holds' does not exist yet; continuing without holds overlay."
-            fi
+          LS_OUT="$(git ls-remote --heads "https://github.com/${GITHUB_REPOSITORY}.git" refs/heads/holds)"
+          HOLDS_SHA="$(printf '%s\n' "${LS_OUT}" | awk '$2 == "refs/heads/holds" {print $1; exit}')"
+          if [[ "${EVENT_NAME}" == "workflow_run" && -z "${HOLDS_SHA}" ]]; then
+            echo "::error::workflow_run triggered from holds branch, but refs/heads/holds was not found on origin"
+            exit 1
+          fi
+          if [[ -z "${HOLDS_SHA}" ]]; then
+            echo "Remote branch 'holds' does not exist yet; continuing without holds overlay."
+          elif [[ ! "${HOLDS_SHA}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Resolved invalid holds commit SHA: ${HOLDS_SHA}"
+            exit 1
           fi
           printf 'holds_sha=%s\n' "${HOLDS_SHA}" >> "${GITHUB_OUTPUT}"
 
@@ -68,7 +64,7 @@ jobs:
         if: steps.resolve-holds.outputs.holds_sha != ''
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: main
+          ref: ${{ github.sha }}
           persist-credentials: false
 
       - name: Checkout holds branch
@@ -77,6 +73,8 @@ jobs:
         with:
           ref: ${{ steps.resolve-holds.outputs.holds_sha }}
           path: _holds
+          submodules: false
+          lfs: false
           persist-credentials: false
 
       - name: Checkout dataplane verifier (pinned)
@@ -112,7 +110,7 @@ jobs:
       - name: Checkout releases (main)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: main
+          ref: ${{ github.sha }}
           persist-credentials: false
 
       - name: Checkout holds branch
@@ -121,6 +119,8 @@ jobs:
         with:
           ref: ${{ needs.validate-holds.outputs.holds_sha }}
           path: _holds
+          submodules: false
+          lfs: false
           persist-credentials: false
 
       - name: Checkout dataplane signing CLI and verifier (pinned)
@@ -136,6 +136,18 @@ jobs:
         with:
           go-version-file: _dataplane/go.mod
           cache: false
+
+      - name: Validate holds branch and stage verified holds before loading signing key
+        if: needs.validate-holds.outputs.holds_sha != ''
+        run: |
+          set -euo pipefail
+          rm -rf "${RUNNER_TEMP}/holds-overlay"
+          ./scripts/verify-holds.sh \
+            --holds-dir _holds \
+            --main-dir . \
+            --dataplane-dir _dataplane \
+            --out-active-staging-holds "${RUNNER_TEMP}/holds-overlay/staging/holds"
+          rm -rf _holds
 
       - name: Write online signing key to runner temp
         env:
@@ -161,7 +173,7 @@ jobs:
           fi
           HOLDS_ARGS=()
           if [[ -n "${HOLDS_SHA}" ]]; then
-            HOLDS_ARGS=(--holds-dir _holds)
+            HOLDS_ARGS=(--holds-dir "${RUNNER_TEMP}/holds-overlay" --allowed-trigger-workflow "")
           fi
           ./scripts/resign-staging.sh \
             --out-dir _site \
@@ -174,9 +186,9 @@ jobs:
           TS_VER="$(cat "${RUNNER_TEMP}/timestamp_version.txt")"
           printf 'timestamp_version=%s\n' "${TS_VER}" >> "${GITHUB_OUTPUT}"
 
-      - name: Remove online signing key from runner temp
+      - name: Remove online signing key and staged holds from runner temp
         if: always()
-        run: rm -f "${RUNNER_TEMP}/online.pem" "${RUNNER_TEMP}/timestamp_version.txt"
+        run: rm -rf "${RUNNER_TEMP}/online.pem" "${RUNNER_TEMP}/timestamp_version.txt" "${RUNNER_TEMP}/holds-overlay" _holds
 
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0

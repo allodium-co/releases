@@ -81,5 +81,5 @@ fi
 
 (
   cd "$DATAPLANE_DIR"
-  go run "./$(basename "$VERIFY_TMP")" "${ARGS[@]}"
+  CGO_ENABLED=0 go run "./$(basename "$VERIFY_TMP")" "${ARGS[@]}"
 )
