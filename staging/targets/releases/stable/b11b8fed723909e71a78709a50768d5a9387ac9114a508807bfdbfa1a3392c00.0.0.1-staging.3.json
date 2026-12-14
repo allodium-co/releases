@@ -1,0 +1,28 @@
+{
+  "schema": 1,
+  "version": "0.0.1-staging.3",
+  "sequence": 3,
+  "channel": "stable",
+  "kind": "feature",
+  "summary": "Staging dry-run verification release with logical compute namespace and probe chart",
+  "source": {
+    "repo": "allodium-co/dataplane",
+    "tag": "v0.0.1-staging.3",
+    "commit": "06b46f086405c0cbea9072b9fdd11ccb6fa23ae6"
+  },
+  "requires": {
+    "updater": 1
+  },
+  "components": [
+    {
+      "name": "compute",
+      "module": "base",
+      "namespace": "compute",
+      "chart": {
+        "name": "allodium-dataplane-compute",
+        "version": "0.0.1-staging.3",
+        "digest": "sha256:650de5f1dc154b05e413468f61ef36feb0799d7e277db25671821600c1bf2e00"
+      }
+    }
+  ]
+}
