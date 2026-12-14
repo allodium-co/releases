@@ -138,13 +138,16 @@ if [[ "$RUN_EPHEMERAL_E2E" == "1" ]]; then
 package main
 
 import (
+	"bytes"
 	"crypto"
 	"crypto/ecdsa"
 	"crypto/x509"
+	"encoding/json"
 	"encoding/pem"
 	"os"
 	"time"
 
+	"github.com/secure-systems-lab/go-securesystemslib/cjson"
 	"github.com/sigstore/sigstore/pkg/signature"
 	"github.com/theupdateframework/go-tuf/v2/metadata"
 )
@@ -202,6 +205,50 @@ func main() {
 			panic(err)
 		}
 		if err := os.WriteFile(os.Args[2], out, 0o600); err != nil {
+			panic(err)
+		}
+	case "sign-raw-hold":
+		// Args: <out-path> <digest> <reason> <key-pem>
+		s := loadSigner(os.Args[5])
+		pub, err := s.PublicKey()
+		if err != nil {
+			panic(err)
+		}
+		metaKey, err := metadata.KeyFromPublicKey(pub)
+		if err != nil {
+			panic(err)
+		}
+		keyID, err := metaKey.ID()
+		if err != nil {
+			panic(err)
+		}
+		now := time.Now().UTC().Truncate(time.Second)
+		signed := map[string]any{
+			"schema":    1,
+			"digest":    os.Args[3],
+			"reason":    os.Args[4],
+			"issued_at": now.Format(time.RFC3339),
+			"expires":   now.Add(7 * 24 * time.Hour).Format(time.RFC3339),
+		}
+		payload, err := cjson.EncodeCanonical(signed)
+		if err != nil {
+			panic(err)
+		}
+		sigBytes, err := s.SignMessage(bytes.NewReader(payload))
+		if err != nil {
+			panic(err)
+		}
+		raw, err := json.MarshalIndent(map[string]any{
+			"signed": signed,
+			"signatures": []metadata.Signature{{
+				KeyID:     keyID,
+				Signature: metadata.HexBytes(sigBytes),
+			}},
+		}, "", "  ")
+		if err != nil {
+			panic(err)
+		}
+		if err := os.WriteFile(os.Args[2], append(raw, '\n'), 0o644); err != nil {
 			panic(err)
 		}
 	default:
@@ -316,4 +363,242 @@ GOEOF
     exit 1
   fi
   echo "OK: offline role threshold tripped offline freshness alarm as expected"
+
+  # 6. Single-signer hold (1 targets key) published via holds branch overlay is served
+  #    and reported as held by both release-verifier CLI and Verifier.PollOnce Release status.
+  LATEST_MANIFEST="${EPH_REPO}/targets/releases/stable/0.0.1-staging.3.json"
+  LATEST_HEX="$(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$LATEST_MANIFEST")"
+  LATEST_DIGEST="sha256:${LATEST_HEX}"
+
+  HOLD_SIGN_REPO="${TMP_DIR}/hold-sign-repo"
+  cp -R "$EPH_REPO" "$HOLD_SIGN_REPO"
+  "$CLI_BIN" hold \
+    --repo "$HOLD_SIGN_REPO" \
+    --digest "$LATEST_DIGEST" \
+    --reason "soak hold test by single targets signer" \
+    --key "file:${KEYS_DIR}/t1.pem" \
+    --expires-days 7 >/dev/null
+
+  EPH_HOLDS="${TMP_DIR}/holds-valid-targets"
+  mkdir -p "${EPH_HOLDS}/.github/workflows" "${EPH_HOLDS}/staging/holds"
+  cp "${REPO_ROOT}/.github/workflows/holds-publish.yml" "${EPH_HOLDS}/.github/workflows/holds-publish.yml"
+  cp "${HOLD_SIGN_REPO}/holds/${LATEST_HEX}.json" "${EPH_HOLDS}/staging/holds/${LATEST_HEX}.json"
+
+  PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
+  python3 -m http.server "$PORT" --bind 127.0.0.1 --directory "${TMP_DIR}/out-recovered" >/dev/null 2>&1 &
+  HTTP_PID=$!
+  sleep 1
+
+  "${SCRIPT_DIR}/resign-staging.sh" \
+    --staging-dir "$EPH_REPO" \
+    --main-dir "$REPO_ROOT" \
+    --holds-dir "$EPH_HOLDS" \
+    --out-dir "${TMP_DIR}/out-held" \
+    --dataplane-dir "$DATAPLANE_DIR" \
+    --online-key "${KEYS_DIR}/online.pem" \
+    --live-feed-url "http://127.0.0.1:${PORT}/staging" \
+    --require-existing-live \
+    --out-version-file "${TMP_DIR}/held-ver.txt"
+
+  kill "$HTTP_PID" 2>/dev/null || true
+  wait "$HTTP_PID" 2>/dev/null || true
+  HTTP_PID=""
+
+  if [[ ! -f "${TMP_DIR}/out-held/staging/holds/${LATEST_HEX}.json" ]]; then
+    echo "ERROR: expected verified active hold to be published in assembled feed" >&2
+    exit 1
+  fi
+  set +e
+  HELD_VERIFY_JSON="$("$VERIFIER_BIN" verify \
+    --feed-dir "${TMP_DIR}/out-held/staging" \
+    --pinned-root "${TMP_DIR}/out-held/staging/metadata/1.root.json" \
+    --channel stable \
+    --min-sequence 1 \
+    --output json)"
+  HELD_VERIFY_RC=$?
+  set -e
+  if [[ "$HELD_VERIFY_RC" -eq 0 ]] || [[ "$(printf '%s' "$HELD_VERIFY_JSON" | jq -r '.reason // empty')" != "held" ]]; then
+    echo "ERROR: expected release-verifier verify to report reason=held (rc=${HELD_VERIFY_RC}, json=${HELD_VERIFY_JSON})" >&2
+    exit 1
+  fi
+
+  VERIFY_TMP="$(mktemp -d "${DATAPLANE_DIR}/.verify_held.XXXXXX")"
+  cp "${SCRIPT_DIR}/verify_committed.go" "${VERIFY_TMP}/main.go"
+  (
+    cd "$DATAPLANE_DIR"
+    go run "./$(basename "$VERIFY_TMP")" \
+      -verify-release-held "${TMP_DIR}/out-held/staging" \
+      -pinned-root "${TMP_DIR}/out-held/staging/metadata/1.root.json" \
+      -channel stable \
+      -min-sequence 1 \
+      -expected-held-digest "$LATEST_DIGEST"
+  )
+  rm -rf "$VERIFY_TMP"
+  VERIFY_TMP=""
+  echo "OK: single-signer targets key hold published and verifier Release status reported held"
+
+  # 7. Subsequent re-sign (e.g. daily cron) preserves the active hold and increments version.
+  PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
+  python3 -m http.server "$PORT" --bind 127.0.0.1 --directory "${TMP_DIR}/out-held" >/dev/null 2>&1 &
+  HTTP_PID=$!
+  sleep 1
+
+  "${SCRIPT_DIR}/resign-staging.sh" \
+    --staging-dir "$EPH_REPO" \
+    --main-dir "$REPO_ROOT" \
+    --holds-dir "$EPH_HOLDS" \
+    --out-dir "${TMP_DIR}/out-held-resigned" \
+    --dataplane-dir "$DATAPLANE_DIR" \
+    --online-key "${KEYS_DIR}/online.pem" \
+    --live-feed-url "http://127.0.0.1:${PORT}/staging" \
+    --require-existing-live \
+    --out-version-file "${TMP_DIR}/held-resigned-ver.txt"
+
+  kill "$HTTP_PID" 2>/dev/null || true
+  wait "$HTTP_PID" 2>/dev/null || true
+  HTTP_PID=""
+
+  if [[ "$(cat "${TMP_DIR}/held-resigned-ver.txt")" != "4" ]] || [[ ! -f "${TMP_DIR}/out-held-resigned/staging/holds/${LATEST_HEX}.json" ]]; then
+    echo "ERROR: subsequent re-sign did not preserve active hold or bump timestamp to v4" >&2
+    exit 1
+  fi
+  echo "OK: subsequent re-sign preserved active hold and bumped version to v4"
+
+  # 8. Single-signer root key hold is also accepted.
+  HOLD_ROOT_REPO="${TMP_DIR}/hold-root-repo"
+  cp -R "$EPH_REPO" "$HOLD_ROOT_REPO"
+  "$CLI_BIN" hold \
+    --repo "$HOLD_ROOT_REPO" \
+    --digest "$LATEST_DIGEST" \
+    --reason "soak hold test by single root signer" \
+    --key "file:${KEYS_DIR}/r1.pem" \
+    --expires-days 7 >/dev/null
+
+  EPH_HOLDS_ROOT="${TMP_DIR}/holds-valid-root"
+  mkdir -p "${EPH_HOLDS_ROOT}/.github/workflows" "${EPH_HOLDS_ROOT}/staging/holds"
+  cp "${REPO_ROOT}/.github/workflows/holds-publish.yml" "${EPH_HOLDS_ROOT}/.github/workflows/holds-publish.yml"
+  cp "${HOLD_ROOT_REPO}/holds/${LATEST_HEX}.json" "${EPH_HOLDS_ROOT}/staging/holds/${LATEST_HEX}.json"
+
+  "${SCRIPT_DIR}/verify-holds.sh" \
+    --holds-dir "$EPH_HOLDS_ROOT" \
+    --main-dir "$REPO_ROOT" \
+    --staging-dir "$EPH_REPO" \
+    --dataplane-dir "$DATAPLANE_DIR"
+  echo "OK: single-signer root key hold accepted"
+
+  # 9. Hold signed by an unknown key MUST be refused and not published.
+  "$CLI_BIN" key generate-software --out "${KEYS_DIR}/unknown.pem" --out-pub "${KEYS_DIR}/unknown.pub.pem" >/dev/null
+  EPH_HOLDS_UNKNOWN="${TMP_DIR}/holds-unknown-key"
+  mkdir -p "${EPH_HOLDS_UNKNOWN}/.github/workflows" "${EPH_HOLDS_UNKNOWN}/staging/holds"
+  cp "${REPO_ROOT}/.github/workflows/holds-publish.yml" "${EPH_HOLDS_UNKNOWN}/.github/workflows/holds-publish.yml"
+  (
+    cd "$DATAPLANE_DIR"
+    go run "${TMP_DIR}/sign_targets.go" \
+      sign-raw-hold \
+      "${EPH_HOLDS_UNKNOWN}/staging/holds/${LATEST_HEX}.json" \
+      "$LATEST_DIGEST" \
+      "unauthorized hold" \
+      "${KEYS_DIR}/unknown.pem"
+  )
+  if "${SCRIPT_DIR}/verify-holds.sh" \
+    --holds-dir "$EPH_HOLDS_UNKNOWN" \
+    --main-dir "$REPO_ROOT" \
+    --staging-dir "$EPH_REPO" \
+    --dataplane-dir "$DATAPLANE_DIR" >/dev/null 2>&1; then
+    echo "ERROR: hold signed by unknown key must be refused" >&2
+    exit 1
+  fi
+  if "${SCRIPT_DIR}/resign-staging.sh" \
+    --staging-dir "$EPH_REPO" \
+    --main-dir "$REPO_ROOT" \
+    --holds-dir "$EPH_HOLDS_UNKNOWN" \
+    --out-dir "${TMP_DIR}/out-unknown-hold" \
+    --dataplane-dir "$DATAPLANE_DIR" \
+    --online-key "${KEYS_DIR}/online.pem" \
+    --live-feed-url "" >/dev/null 2>&1; then
+    echo "ERROR: resign-staging.sh must refuse hold signed by unknown key" >&2
+    exit 1
+  fi
+  if [[ -e "${TMP_DIR}/out-unknown-hold" ]]; then
+    echo "ERROR: refused unknown-key hold must not produce an output feed" >&2
+    exit 1
+  fi
+  echo "OK: hold signed by unknown key refused and not published"
+
+  # 10. Hold signed by online (snapshot/timestamp) key MUST be refused.
+  EPH_HOLDS_ONLINE="${TMP_DIR}/holds-online-key"
+  mkdir -p "${EPH_HOLDS_ONLINE}/.github/workflows" "${EPH_HOLDS_ONLINE}/staging/holds"
+  cp "${REPO_ROOT}/.github/workflows/holds-publish.yml" "${EPH_HOLDS_ONLINE}/.github/workflows/holds-publish.yml"
+  (
+    cd "$DATAPLANE_DIR"
+    go run "${TMP_DIR}/sign_targets.go" \
+      sign-raw-hold \
+      "${EPH_HOLDS_ONLINE}/staging/holds/${LATEST_HEX}.json" \
+      "$LATEST_DIGEST" \
+      "online key should not sign holds" \
+      "${KEYS_DIR}/online.pem"
+  )
+  if "${SCRIPT_DIR}/verify-holds.sh" \
+    --holds-dir "$EPH_HOLDS_ONLINE" \
+    --main-dir "$REPO_ROOT" \
+    --staging-dir "$EPH_REPO" \
+    --dataplane-dir "$DATAPLANE_DIR" >/dev/null 2>&1; then
+    echo "ERROR: hold signed by online key must be refused" >&2
+    exit 1
+  fi
+  echo "OK: hold signed by online key refused"
+
+  # 11. Hold with mismatched filename MUST be refused.
+  EPH_HOLDS_BADNAME="${TMP_DIR}/holds-bad-filename"
+  mkdir -p "${EPH_HOLDS_BADNAME}/.github/workflows" "${EPH_HOLDS_BADNAME}/staging/holds"
+  cp "${REPO_ROOT}/.github/workflows/holds-publish.yml" "${EPH_HOLDS_BADNAME}/.github/workflows/holds-publish.yml"
+  cp "${HOLD_SIGN_REPO}/holds/${LATEST_HEX}.json" "${EPH_HOLDS_BADNAME}/staging/holds/0000000000000000000000000000000000000000000000000000000000000000.json"
+  if "${SCRIPT_DIR}/verify-holds.sh" \
+    --holds-dir "$EPH_HOLDS_BADNAME" \
+    --main-dir "$REPO_ROOT" \
+    --staging-dir "$EPH_REPO" \
+    --dataplane-dir "$DATAPLANE_DIR" >/dev/null 2>&1; then
+    echo "ERROR: hold with filename not matching digest must be refused" >&2
+    exit 1
+  fi
+  echo "OK: hold with mismatched filename refused"
+
+  # 12. Pushes to holds touching targets, root, revocations.json, modified workflow,
+  #     symlinks, or uninitialized production/holds MUST be refused.
+  for bad_case in targets root revocations workflow symlink prod; do
+    BAD_DIR="${TMP_DIR}/holds-bad-${bad_case}"
+    cp -R "$EPH_HOLDS" "$BAD_DIR"
+    case "$bad_case" in
+      targets)
+        mkdir -p "${BAD_DIR}/staging/metadata"
+        cp "${EPH_REPO}/metadata/3.targets.json" "${BAD_DIR}/staging/metadata/3.targets.json"
+        ;;
+      root)
+        mkdir -p "${BAD_DIR}/staging/metadata"
+        cp "${EPH_REPO}/metadata/1.root.json" "${BAD_DIR}/staging/metadata/1.root.json"
+        ;;
+      revocations)
+        cp "${EPH_REPO}/revocations.json" "${BAD_DIR}/staging/revocations.json"
+        ;;
+      workflow)
+        printf '\n# tampered\n' >> "${BAD_DIR}/.github/workflows/holds-publish.yml"
+        ;;
+      symlink)
+        ln -s "${HOLD_SIGN_REPO}/holds/${LATEST_HEX}.json" "${BAD_DIR}/staging/holds/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.json"
+        ;;
+      prod)
+        mkdir -p "${BAD_DIR}/production/holds"
+        cp "${HOLD_SIGN_REPO}/holds/${LATEST_HEX}.json" "${BAD_DIR}/production/holds/${LATEST_HEX}.json"
+        ;;
+    esac
+    if "${SCRIPT_DIR}/verify-holds.sh" \
+      --holds-dir "$BAD_DIR" \
+      --main-dir "$REPO_ROOT" \
+      --staging-dir "$EPH_REPO" \
+      --dataplane-dir "$DATAPLANE_DIR" >/dev/null 2>&1; then
+      echo "ERROR: holds branch touching ${bad_case} must be refused" >&2
+      exit 1
+    fi
+  done
+  echo "OK: holds branch refused targets, root, revocations.json, modified workflow, symlink, and uninitialized production/holds"
 fi

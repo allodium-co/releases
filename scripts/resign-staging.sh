@@ -9,6 +9,9 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 STAGING_DIR="${REPO_ROOT}/staging"
+MAIN_DIR="${REPO_ROOT}"
+HOLDS_DIR=""
+ALLOWED_TRIGGER_WORKFLOW=".github/workflows/holds-publish.yml"
 OUT_DIR=""
 DATAPLANE_DIR=""
 ONLINE_KEY=""
@@ -23,15 +26,19 @@ OUT_VERSION_FILE=""
 usage() {
   cat <<'EOF' >&2
 usage: resign-staging.sh --out-dir <dir> --dataplane-dir <dir> --online-key <pem> [options]
-  --staging-dir <dir>             source staging TUF directory (default: <repo>/staging)
-  --live-feed-url <url>           live Pages feed URL to preserve monotonic versions (empty disables fetch)
-  --snapshot-expires-days <n>     snapshot expiry in days (default: 30)
-  --timestamp-expires-days <n>    timestamp expiry in days (default: 7)
-  --min-freshness-hours <n>       online freshness assertion threshold in hours (default: 72)
-  --offline-min-days <n>          offline freshness assertion threshold in days (default: 14)
-  --require-existing-live         fail if live feed returns 404 (default)
-  --allow-initial-404             allow HTTP 404 from live feed (one-time bootstrap publish only)
-  --out-version-file <path>       optional file to write newly signed timestamp version number
+  --staging-dir <dir>               source staging TUF directory (default: <repo>/staging)
+  --main-dir <dir>                  main repository directory for hold validation (default: <repo>)
+  --holds-dir <dir>                 optional holds branch directory to validate and overlay
+  --allowed-trigger-workflow <rel>  trigger workflow path allowed in --holds-dir if matching main
+                                    (default: .github/workflows/holds-publish.yml; empty disallows)
+  --live-feed-url <url>             live Pages feed URL to preserve monotonic versions (empty disables fetch)
+  --snapshot-expires-days <n>       snapshot expiry in days (default: 30)
+  --timestamp-expires-days <n>      timestamp expiry in days (default: 7)
+  --min-freshness-hours <n>         online freshness assertion threshold in hours (default: 72)
+  --offline-min-days <n>            offline freshness assertion threshold in days (default: 14)
+  --require-existing-live           fail if live feed returns 404 (default)
+  --allow-initial-404               allow HTTP 404 from live feed (one-time bootstrap publish only)
+  --out-version-file <path>         optional file to write newly signed timestamp version number
 EOF
   exit 2
 }
@@ -39,6 +46,9 @@ EOF
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --staging-dir) STAGING_DIR="$2"; shift 2 ;;
+    --main-dir) MAIN_DIR="$2"; shift 2 ;;
+    --holds-dir) HOLDS_DIR="$2"; shift 2 ;;
+    --allowed-trigger-workflow) ALLOWED_TRIGGER_WORKFLOW="$2"; shift 2 ;;
     --out-dir) OUT_DIR="$2"; shift 2 ;;
     --dataplane-dir) DATAPLANE_DIR="$2"; shift 2 ;;
     --online-key) ONLINE_KEY="$2"; shift 2 ;;
@@ -58,8 +68,13 @@ done
 if [[ -z "$OUT_DIR" || -z "$DATAPLANE_DIR" || -z "$ONLINE_KEY" ]]; then
   usage
 fi
+STAGING_DIR="$(cd "$STAGING_DIR" && pwd)"
+MAIN_DIR="$(cd "$MAIN_DIR" && pwd)"
 DATAPLANE_DIR="$(cd "$DATAPLANE_DIR" && pwd)"
 ONLINE_KEY="$(cd "$(dirname "$ONLINE_KEY")" && pwd)/$(basename "$ONLINE_KEY")"
+if [[ -n "$HOLDS_DIR" ]]; then
+  HOLDS_DIR="$(cd "$HOLDS_DIR" && pwd)"
+fi
 
 WORK_TMP="$(mktemp -d)"
 VERIFY_TMP=""
@@ -67,6 +82,19 @@ cleanup() {
   rm -rf "$WORK_TMP" "${VERIFY_TMP:-}"
 }
 trap cleanup EXIT
+
+ACTIVE_HOLDS_DIR=""
+if [[ -n "$HOLDS_DIR" ]]; then
+  ACTIVE_HOLDS_DIR="${WORK_TMP}/active-staging-holds"
+  echo "==> Validating holds branch directory ${HOLDS_DIR} against main staging root"
+  "${SCRIPT_DIR}/verify-holds.sh" \
+    --holds-dir "$HOLDS_DIR" \
+    --main-dir "$MAIN_DIR" \
+    --staging-dir "$STAGING_DIR" \
+    --dataplane-dir "$DATAPLANE_DIR" \
+    --allowed-trigger-workflow "$ALLOWED_TRIGGER_WORKFLOW" \
+    --out-active-staging-holds "$ACTIVE_HOLDS_DIR"
+fi
 
 CLI_BIN="${WORK_TMP}/allodium-release"
 VERIFIER_BIN="${WORK_TMP}/release-verifier"
@@ -85,6 +113,7 @@ cp -R "${STAGING_DIR}/." "${OUT_DIR}/staging/"
 rm -f "${OUT_DIR}/staging/metadata/timestamp.json" \
       "${OUT_DIR}/staging/metadata/snapshot.json" \
       "${OUT_DIR}/staging/metadata/"*.snapshot.json
+rm -rf "${OUT_DIR}/staging/holds"
 
 # Disable Jekyll so GitHub Pages serves static JSON and hashed filenames verbatim.
 touch "${OUT_DIR}/.nojekyll"
@@ -169,6 +198,15 @@ if [[ -n "$LIVE_FEED_URL" ]]; then
   fi
 fi
 
+if [[ -n "$ACTIVE_HOLDS_DIR" ]]; then
+  ACTIVE_HOLD_COUNT="$(find "$ACTIVE_HOLDS_DIR" -maxdepth 1 -type f -name '*.json' | wc -l | tr -d ' ')"
+  if (( ACTIVE_HOLD_COUNT > 0 )); then
+    mkdir -p "${OUT_DIR}/staging/holds"
+    cp "${ACTIVE_HOLDS_DIR}/"*.json "${OUT_DIR}/staging/holds/"
+    echo "==> Overlaid ${ACTIVE_HOLD_COUNT} verified active staging hold(s) from holds branch"
+  fi
+fi
+
 echo "==> Signing snapshot (${SNAPSHOT_EXPIRES_DAYS}d) and timestamp (${TIMESTAMP_EXPIRES_DAYS}d)"
 "$CLI_BIN" sign snapshot \
   --repo "${OUT_DIR}/staging" \
@@ -194,17 +232,46 @@ echo "==> Verifying assembled staging feed with allodium-release verify"
   --min-sequence 1
 
 echo "==> Verifying assembled staging feed with release-verifier verify (releasetrust.Verify)"
-"$VERIFIER_BIN" verify \
+set +e
+VERIFY_JSON="$("$VERIFIER_BIN" verify \
   --feed-dir "${OUT_DIR}/staging" \
   --pinned-root "${OUT_DIR}/staging/metadata/1.root.json" \
   --channel stable \
   --min-sequence 1 \
-  --output json
+  --output json)"
+VERIFY_RC=$?
+set -e
+printf '%s\n' "${VERIFY_JSON}"
+
+RENDER_FEED_DIR="${OUT_DIR}/staging"
+if [[ "$VERIFY_RC" -ne 0 ]]; then
+  VERIFY_REASON="$(printf '%s' "${VERIFY_JSON}" | jq -r '.reason // empty' 2>/dev/null || true)"
+  PUBLISHED_HOLD_COUNT=0
+  if [[ -d "${OUT_DIR}/staging/holds" ]]; then
+    PUBLISHED_HOLD_COUNT="$(find "${OUT_DIR}/staging/holds" -maxdepth 1 -type f -name '*.json' | wc -l | tr -d ' ')"
+  fi
+  if [[ "$VERIFY_REASON" == "held" && "$PUBLISHED_HOLD_COUNT" -gt 0 ]]; then
+    echo "    Latest release is actively held (reason=held); verifying underlying unheld feed and chart render"
+    UNHELD_DIR="${WORK_TMP}/staging-unheld"
+    rm -rf "$UNHELD_DIR"
+    cp -R "${OUT_DIR}/staging" "$UNHELD_DIR"
+    rm -rf "${UNHELD_DIR}/holds"
+    "$VERIFIER_BIN" verify \
+      --feed-dir "$UNHELD_DIR" \
+      --pinned-root "${UNHELD_DIR}/metadata/1.root.json" \
+      --channel stable \
+      --min-sequence 1 \
+      --output json
+    RENDER_FEED_DIR="$UNHELD_DIR"
+  else
+    exit "$VERIFY_RC"
+  fi
+fi
 
 echo "==> Verifying assembled staging feed chart fetch and render with release-verifier render"
 RENDERED_YAML="$("$VERIFIER_BIN" render \
-  --feed-dir "${OUT_DIR}/staging" \
-  --pinned-root "${OUT_DIR}/staging/metadata/1.root.json" \
+  --feed-dir "${RENDER_FEED_DIR}" \
+  --pinned-root "${RENDER_FEED_DIR}/metadata/1.root.json" \
   --channel stable \
   --min-sequence 1)"
 if [[ -z "${RENDERED_YAML}" ]]; then

@@ -16,7 +16,13 @@ on:
       - 'scripts/resign-staging.sh'
       - 'scripts/check-feed-freshness.sh'
       - 'scripts/verify_committed.go'
+      - 'scripts/verify-holds.sh'
       - '.github/workflows/resign-staging.yml'
+      - '.github/workflows/holds-publish.yml'
+  workflow_run:
+    workflows: ['Publish holds trigger']
+    types: [completed]
+    branches: [holds]
 
 permissions: {}
 
@@ -25,8 +31,77 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  validate-holds:
+    name: Validate holds branch
+    if: ${{ github.event_name != 'workflow_run' || (github.event.workflow_run.head_branch == 'holds' && github.event.workflow_run.head_repository.full_name == github.repository) }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      holds_sha: ${{ steps.resolve-holds.outputs.holds_sha }}
+    steps:
+      - name: Resolve holds branch commit
+        id: resolve-holds
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          WORKFLOW_RUN_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+          HOLDS_SHA=""
+          if [[ "${EVENT_NAME}" == "workflow_run" ]]; then
+            if [[ -z "${WORKFLOW_RUN_HEAD_SHA}" ]]; then
+              echo "::error::workflow_run event missing head_sha for holds branch"
+              exit 1
+            fi
+            HOLDS_SHA="${WORKFLOW_RUN_HEAD_SHA}"
+          else
+            LS_OUT="$(git ls-remote --heads "https://github.com/${GITHUB_REPOSITORY}.git" refs/heads/holds)"
+            if [[ -n "${LS_OUT}" ]]; then
+              HOLDS_SHA="$(printf '%s\n' "${LS_OUT}" | awk '{print $1}')"
+            else
+              echo "Remote branch 'holds' does not exist yet; continuing without holds overlay."
+            fi
+          fi
+          printf 'holds_sha=%s\n' "${HOLDS_SHA}" >> "${GITHUB_OUTPUT}"
+
+      - name: Checkout releases (main)
+        if: steps.resolve-holds.outputs.holds_sha != ''
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: main
+          persist-credentials: false
+
+      - name: Checkout holds branch
+        if: steps.resolve-holds.outputs.holds_sha != ''
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ steps.resolve-holds.outputs.holds_sha }}
+          path: _holds
+          persist-credentials: false
+
+      - name: Checkout dataplane verifier (pinned)
+        if: steps.resolve-holds.outputs.holds_sha != ''
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: allodium-co/dataplane
+          ref: 3da411fd671eff29c0b7d60204f638b032c86efd
+          path: _dataplane
+          persist-credentials: false
+
+      - name: Set up Go
+        if: steps.resolve-holds.outputs.holds_sha != ''
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: _dataplane/go.mod
+          cache-dependency-path: _dataplane/go.sum
+
+      - name: Validate holds branch against main root
+        if: steps.resolve-holds.outputs.holds_sha != ''
+        run: ./scripts/verify-holds.sh --holds-dir _holds --main-dir . --dataplane-dir _dataplane
+
   resign:
     name: Re-sign staging snapshot and timestamp
+    needs: validate-holds
     runs-on: ubuntu-latest
     environment: staging-signing
     permissions:
@@ -34,9 +109,18 @@ jobs:
     outputs:
       timestamp_version: ${{ steps.resign.outputs.timestamp_version }}
     steps:
-      - name: Checkout releases
+      - name: Checkout releases (main)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          ref: main
+          persist-credentials: false
+
+      - name: Checkout holds branch
+        if: needs.validate-holds.outputs.holds_sha != ''
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.validate-holds.outputs.holds_sha }}
+          path: _holds
           persist-credentials: false
 
       - name: Checkout dataplane signing CLI and verifier (pinned)
@@ -68,10 +152,16 @@ jobs:
         id: resign
         env:
           ALLOW_INITIAL_404: ${{ github.event_name == 'workflow_dispatch' && inputs.initial_publish == true }}
+          HOLDS_SHA: ${{ needs.validate-holds.outputs.holds_sha }}
         run: |
+          set -euo pipefail
           LIVE_FLAG="--require-existing-live"
           if [[ "${ALLOW_INITIAL_404}" == "true" ]]; then
             LIVE_FLAG="--allow-initial-404"
+          fi
+          HOLDS_ARGS=()
+          if [[ -n "${HOLDS_SHA}" ]]; then
+            HOLDS_ARGS=(--holds-dir _holds)
           fi
           ./scripts/resign-staging.sh \
             --out-dir _site \
@@ -79,6 +169,7 @@ jobs:
             --online-key "${RUNNER_TEMP}/online.pem" \
             --live-feed-url https://allodium-co.github.io/releases/staging \
             --out-version-file "${RUNNER_TEMP}/timestamp_version.txt" \
+            ${HOLDS_ARGS[@]+"${HOLDS_ARGS[@]}"} \
             "${LIVE_FLAG}"
           TS_VER="$(cat "${RUNNER_TEMP}/timestamp_version.txt")"
           printf 'timestamp_version=%s\n' "${TS_VER}" >> "${GITHUB_OUTPUT}"
@@ -134,6 +225,7 @@ jobs:
 
   check-egress-cidrs:
     name: Check GitHub Pages egress CIDR drift
+    if: ${{ github.event_name != 'workflow_run' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
