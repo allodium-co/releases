@@ -1132,8 +1132,13 @@ func verifyPublishedHoldsIndex(feedDir, pinnedPath string) error {
 		if snapMeta.Signed.Version != v {
 			return fmt.Errorf("snapshot v%d has signed.version=%d", v, snapMeta.Signed.Version)
 		}
-		if err := tm.Root.VerifyDelegate(metadata.SNAPSHOT, snapMeta); err != nil {
-			return fmt.Errorf("verify snapshot v%d signature: %w", v, err)
+		// Only verify the newest snapshot's signature against the latest root;
+		// older retained snapshots (N-1, N-2) may have been signed with a
+		// previous online key before a root rotation.
+		if v == latestSnapVer {
+			if err := tm.Root.VerifyDelegate(metadata.SNAPSHOT, snapMeta); err != nil {
+				return fmt.Errorf("verify snapshot v%d signature: %w", v, err)
+			}
 		}
 		idxMeta := snapMeta.Signed.Meta[holdsIndexMetaKey]
 		if idxMeta == nil {

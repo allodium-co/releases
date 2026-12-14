@@ -94,6 +94,7 @@ OLD_SNAP_VER=""
 OLD_INDEX_VER=""
 PREV_PREV_VER=""
 PREV_PREV_INDEX_VER=""
+LIVE_ROOT_VER=0
 HAS_LIVE_FEED=0
 HAS_LIVE_HOLDS_INDEX=0
 HAS_PREV_PREV_SNAP=0
@@ -152,6 +153,27 @@ if [[ -n "$LIVE_FEED_URL" ]]; then
       -o "${WORK_TMP}/live-snapshot.json" \
       "${LIVE_FEED_URL}/metadata/${OLD_SNAP_VER}.snapshot.json?_cb=${CACHE_BUST}"
 
+    # Determine the latest root version currently published on the live feed so
+    # PREV_FEED_DIR reflects the actual live root during a root rotation.
+    NEXT_ROOT_VER=1
+    while true; do
+      ROOT_CODE="$(curl -sSL --max-time 20 \
+        -H 'Cache-Control: no-cache' \
+        -H 'Pragma: no-cache' \
+        -o /dev/null \
+        -w '%{http_code}' \
+        "${LIVE_FEED_URL}/metadata/${NEXT_ROOT_VER}.root.json?_cb=${CACHE_BUST}")"
+      if [[ "$ROOT_CODE" == "200" ]]; then
+        LIVE_ROOT_VER="$NEXT_ROOT_VER"
+        NEXT_ROOT_VER=$((NEXT_ROOT_VER + 1))
+      elif [[ "$ROOT_CODE" == "404" ]]; then
+        break
+      else
+        echo "ERROR: failed to probe live metadata/${NEXT_ROOT_VER}.root.json (HTTP ${ROOT_CODE})" >&2
+        exit 1
+      fi
+    done
+
     OLD_INDEX_VER="$(jq -r '.signed.meta["holds-index.json"].version // empty' "${WORK_TMP}/live-snapshot.json")"
     if [[ -n "$OLD_INDEX_VER" ]]; then
       if [[ ! "$OLD_INDEX_VER" =~ ^[0-9]+$ || "$OLD_INDEX_VER" != "$OLD_SNAP_VER" ]]; then
@@ -188,20 +210,30 @@ if [[ -n "$LIVE_FEED_URL" ]]; then
         PREV_PREV_INDEX_VER="$(jq -r '.signed.meta["holds-index.json"].version // empty' "${WORK_TMP}/prev-prev-snapshot.json")"
         if [[ -z "$PREV_PREV_INDEX_VER" ]]; then
           HAS_PREV_PREV_SNAP=1
-        elif [[ "$PREV_PREV_INDEX_VER" == "$PREV_PREV_VER" ]]; then
+        elif [[ ! "$PREV_PREV_INDEX_VER" =~ ^[0-9]+$ || "$PREV_PREV_INDEX_VER" != "$PREV_PREV_VER" ]]; then
+          echo "ERROR: live N-2 snapshot v${PREV_PREV_VER} has invalid holds-index.json version '${PREV_PREV_INDEX_VER}'" >&2
+          exit 1
+        else
           PREV_PREV_IDX_CODE="$(curl -sSL --max-time 20 \
             -H 'Cache-Control: no-cache' \
             -H 'Pragma: no-cache' \
             -o "${WORK_TMP}/prev-prev-holds-index.json" \
             -w '%{http_code}' \
             "${LIVE_FEED_URL}/metadata/${PREV_PREV_INDEX_VER}.holds-index.json?_cb=${CACHE_BUST}" || true)"
-          if [[ "$PREV_PREV_IDX_CODE" == "200" ]] && verify_meta_file_matches_snapshot "${WORK_TMP}/prev-prev-snapshot.json" "${WORK_TMP}/prev-prev-holds-index.json" "$PREV_PREV_INDEX_VER"; then
+          if [[ "$PREV_PREV_IDX_CODE" == "200" ]]; then
+            verify_meta_file_matches_snapshot "${WORK_TMP}/prev-prev-snapshot.json" "${WORK_TMP}/prev-prev-holds-index.json" "$PREV_PREV_INDEX_VER"
             HAS_PREV_PREV_SNAP=1
             HAS_PREV_PREV_HOLDS_INDEX=1
+          elif [[ "$PREV_PREV_IDX_CODE" == "404" ]]; then
+            echo "::warning::Skipping N-2 snapshot v${PREV_PREV_VER} retention because metadata/${PREV_PREV_INDEX_VER}.holds-index.json returned HTTP 404" >&2
           else
-            echo "::warning::Skipping N-2 snapshot v${PREV_PREV_VER} retention because its metadata/${PREV_PREV_INDEX_VER}.holds-index.json could not be fetched/verified (HTTP ${PREV_PREV_IDX_CODE})" >&2
+            echo "ERROR: failed to fetch N-2 metadata/${PREV_PREV_INDEX_VER}.holds-index.json (HTTP ${PREV_PREV_IDX_CODE}); refusing to drop N-2 retention" >&2
+            exit 1
           fi
         fi
+      elif [[ "$PREV_PREV_CODE" != "404" ]]; then
+        echo "ERROR: failed to fetch N-2 metadata/${PREV_PREV_VER}.snapshot.json (HTTP ${PREV_PREV_CODE}); refusing to drop N-2 retention" >&2
+        exit 1
       fi
     fi
 
@@ -219,15 +251,17 @@ staging_dir, holds_dir, live_index_path = sys.argv[1], sys.argv[2], sys.argv[3]
 hex_re = re.compile(r'^[0-9a-f]{64}$')
 digest_re = re.compile(r'^sha256:([0-9a-f]{64})$')
 digests = set()
-indexed = set()
+indexed = {}
 
 if live_index_path and os.path.isfile(live_index_path):
     doc = json.load(open(live_index_path, "r", encoding="utf-8"))
-    for k in (doc.get("holds") or {}).keys():
-        m = digest_re.match(k) if isinstance(k, str) else None
-        if m:
-            digests.add(m.group(1))
-            indexed.add(m.group(1))
+    for k, v in (doc.get("holds") or {}).items():
+        mk = digest_re.match(k) if isinstance(k, str) else None
+        mv = digest_re.match(v) if isinstance(v, str) else None
+        if not mk or not mv:
+            sys.exit(f"invalid entry in live holds-index.json: {k!r} -> {v!r}")
+        digests.add(mk.group(1))
+        indexed[mk.group(1)] = mv.group(1)
 
 for path in glob.glob(os.path.join(staging_dir, "metadata", "*.targets.json")):
     try:
@@ -252,12 +286,14 @@ for d in (
                     digests.add(stem)
 
 for h in sorted(digests):
-    flag = "indexed" if h in indexed else "probe"
-    print(f"{h} {flag}")
+    if h in indexed:
+        print(f"{h} indexed {indexed[h]}")
+    else:
+        print(f"{h} probe -")
 PY
 )"
     LIVE_HOLD_FETCHED=0
-    while IFS=' ' read -r hex kind; do
+    while IFS=' ' read -r hex kind expected_sha; do
       [[ -z "$hex" ]] && continue
       HOLD_CODE="$(curl -sSL --max-time 20 \
         -H 'Cache-Control: no-cache' \
@@ -266,6 +302,13 @@ PY
         -w '%{http_code}' \
         "${LIVE_FEED_URL}/holds/${hex}.json?_cb=${CACHE_BUST}")"
       if [[ "$HOLD_CODE" == "200" ]]; then
+        if [[ "$kind" == "indexed" ]]; then
+          GOT_SHA="$(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "${WORK_TMP}/live-hold-probe.json")"
+          if [[ "$GOT_SHA" != "$expected_sha" ]]; then
+            echo "ERROR: live holds-index expects holds/${hex}.json sha256=${expected_sha}, got ${GOT_SHA}; refusing to carry forward mismatched hold" >&2
+            exit 1
+          fi
+        fi
         mv "${WORK_TMP}/live-hold-probe.json" "${LIVE_HOLDS_DIR}/${hex}.json"
         LIVE_HOLD_FETCHED=$((LIVE_HOLD_FETCHED + 1))
       elif [[ "$HOLD_CODE" == "404" && "$kind" == "probe" ]]; then
@@ -290,6 +333,16 @@ PY
     exit 1
   fi
 fi
+
+CLI_BIN="${WORK_TMP}/allodium-release"
+VERIFIER_BIN="${WORK_TMP}/release-verifier"
+
+echo "==> Building allodium-release and release-verifier from ${DATAPLANE_DIR}"
+(
+  cd "$DATAPLANE_DIR"
+  CGO_ENABLED=0 go build -o "$CLI_BIN" ./cmd/allodium-release
+  CGO_ENABLED=0 go build -o "$VERIFIER_BIN" ./cmd/release-verifier
+)
 
 ACTIVE_HOLDS_DIR="${WORK_TMP}/active-staging-holds"
 mkdir -p "$ACTIVE_HOLDS_DIR"
@@ -318,16 +371,6 @@ if [[ -n "$HOLDS_DIR" || "$LIVE_HOLD_COUNT" -gt 0 ]]; then
   fi
   "${SCRIPT_DIR}/verify-holds.sh" "${VERIFY_HOLDS_ARGS[@]}"
 fi
-
-CLI_BIN="${WORK_TMP}/allodium-release"
-VERIFIER_BIN="${WORK_TMP}/release-verifier"
-
-echo "==> Building allodium-release and release-verifier from ${DATAPLANE_DIR}"
-(
-  cd "$DATAPLANE_DIR"
-  CGO_ENABLED=0 go build -o "$CLI_BIN" ./cmd/allodium-release
-  CGO_ENABLED=0 go build -o "$VERIFIER_BIN" ./cmd/release-verifier
-)
 
 rm -rf "$OUT_DIR"
 mkdir -p "${OUT_DIR}/staging"
@@ -379,6 +422,19 @@ if [[ "$HAS_LIVE_FEED" == "1" ]]; then
     PREV_FEED_DIR="${WORK_TMP}/prev-feed"
     mkdir -p "$PREV_FEED_DIR"
     cp -R "${OUT_DIR}/staging/." "${PREV_FEED_DIR}/"
+    if (( LIVE_ROOT_VER > 0 )); then
+      for rf in "${PREV_FEED_DIR}/metadata/"*.root.json; do
+        [[ -e "$rf" ]] || continue
+        rbase="$(basename "$rf")"
+        rver="${rbase%.root.json}"
+        if [[ "$rver" =~ ^[0-9]+$ ]] && (( 10#${rver} > 10#${LIVE_ROOT_VER} )); then
+          rm -f "$rf"
+        fi
+      done
+      if [[ -f "${PREV_FEED_DIR}/metadata/${LIVE_ROOT_VER}.root.json" ]]; then
+        cp "${PREV_FEED_DIR}/metadata/${LIVE_ROOT_VER}.root.json" "${PREV_FEED_DIR}/metadata/root.json"
+      fi
+    fi
   fi
 fi
 
@@ -386,7 +442,29 @@ ACTIVE_HOLD_COUNT="$(find "$ACTIVE_HOLDS_DIR" -maxdepth 1 -type f -name '*.json'
 if (( ACTIVE_HOLD_COUNT > 0 )); then
   mkdir -p "${OUT_DIR}/staging/holds"
   cp "${ACTIVE_HOLDS_DIR}/"*.json "${OUT_DIR}/staging/holds/"
-  echo "==> Published ${ACTIVE_HOLD_COUNT} verified active staging hold(s)"
+  # Drop any hold that expired between verify-holds and snapshot signing so no
+  # expired file is left behind in holds/ out of sync with the snapshot index.
+  python3 - "${OUT_DIR}/staging/holds" <<'PY'
+import datetime as dt, json, os, sys
+
+holds_dir = sys.argv[1]
+now = dt.datetime.now(dt.timezone.utc)
+for name in sorted(os.listdir(holds_dir)):
+    if not name.endswith(".json"):
+        continue
+    p = os.path.join(holds_dir, name)
+    doc = json.load(open(p, "r", encoding="utf-8"))
+    exp_raw = (doc.get("signed") or {}).get("expires", "")
+    exp = dt.datetime.fromisoformat(exp_raw.replace("Z", "+00:00")).astimezone(dt.timezone.utc)
+    if now >= exp:
+        os.remove(p)
+PY
+  ACTIVE_HOLD_COUNT="$(find "${OUT_DIR}/staging/holds" -maxdepth 1 -type f -name '*.json' | wc -l | tr -d ' ')"
+  if (( ACTIVE_HOLD_COUNT == 0 )); then
+    rmdir "${OUT_DIR}/staging/holds"
+  else
+    echo "==> Published ${ACTIVE_HOLD_COUNT} verified active staging hold(s)"
+  fi
 fi
 
 echo "==> Signing snapshot (${SNAPSHOT_EXPIRES_DAYS}d) and timestamp (${TIMESTAMP_EXPIRES_DAYS}d)"

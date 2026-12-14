@@ -102,7 +102,8 @@ immediately without opening a pull request or waiting for the other signer:
     `holds-index.json`, the re-sign job reads `metadata/<N-1>.holds-index.json`
     (verified against the live snapshot's hash and length) and probes every
     indexed digest alongside known targets, `holds/`, and `hold-lifts/`,
-    failing closed if an indexed live hold returns HTTP 404.
+    failing closed if an indexed live hold returns HTTP 404 or its SHA-256
+    differs from the live index.
 
 ### Holds index (covered by `snapshot`)
 

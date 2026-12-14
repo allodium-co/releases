@@ -147,11 +147,14 @@ import (
 	"bytes"
 	"crypto"
 	"crypto/ecdsa"
+	"crypto/sha256"
 	"crypto/x509"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
 	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/secure-systems-lab/go-securesystemslib/cjson"
@@ -273,6 +276,83 @@ func main() {
 			panic(err)
 		}
 		if err := os.WriteFile(os.Args[2], append(raw, '\n'), 0o644); err != nil {
+			panic(err)
+		}
+	case "reindex-snapshot":
+		// reindex-snapshot <feed-staging-dir> <snap-ver> <online-key-pem> <manifest-digest> <hold-file-path>
+		feedDir := os.Args[2]
+		var snapVer int64
+		if _, err := fmt.Sscanf(os.Args[3], "%d", &snapVer); err != nil {
+			panic(err)
+		}
+		onlineSigner := loadSigner(os.Args[4])
+		manifestDigest := os.Args[5]
+		holdRaw, err := os.ReadFile(os.Args[6])
+		if err != nil {
+			panic(err)
+		}
+		holdSum := sha256.Sum256(holdRaw)
+		idxBytes, err := json.Marshal(struct {
+			Schema int               `json:"schema"`
+			Holds  map[string]string `json:"holds"`
+		}{
+			Schema: 1,
+			Holds: map[string]string{
+				manifestDigest: "sha256:" + hex.EncodeToString(holdSum[:]),
+			},
+		})
+		if err != nil {
+			panic(err)
+		}
+		idxPath := filepath.Join(feedDir, "metadata", fmt.Sprintf("%d.holds-index.json", snapVer))
+		if err := os.WriteFile(idxPath, idxBytes, 0o644); err != nil {
+			panic(err)
+		}
+		snapPath := filepath.Join(feedDir, "metadata", fmt.Sprintf("%d.snapshot.json", snapVer))
+		snap, err := metadata.Snapshot().FromFile(snapPath)
+		if err != nil {
+			panic(err)
+		}
+		idxSum := sha256.Sum256(idxBytes)
+		snap.Signed.Meta["holds-index.json"] = &metadata.MetaFiles{
+			Version: snapVer,
+			Length:  int64(len(idxBytes)),
+			Hashes:  metadata.Hashes{"sha256": metadata.HexBytes(idxSum[:])},
+		}
+		snap.ClearSignatures()
+		if _, err := snap.Sign(onlineSigner); err != nil {
+			panic(err)
+		}
+		snapBytes, err := snap.ToBytes(true)
+		if err != nil {
+			panic(err)
+		}
+		if err := os.WriteFile(snapPath, snapBytes, 0o644); err != nil {
+			panic(err)
+		}
+		if err := os.WriteFile(filepath.Join(feedDir, "metadata", "snapshot.json"), snapBytes, 0o644); err != nil {
+			panic(err)
+		}
+		tsPath := filepath.Join(feedDir, "metadata", "timestamp.json")
+		ts, err := metadata.Timestamp().FromFile(tsPath)
+		if err != nil {
+			panic(err)
+		}
+		snapSum := sha256.Sum256(snapBytes)
+		ts.Signed.Meta["snapshot.json"] = &metadata.MetaFiles{
+			Version: snapVer,
+			Length:  int64(len(snapBytes)),
+			Hashes:  metadata.Hashes{"sha256": metadata.HexBytes(snapSum[:])},
+		}
+		ts.ClearSignatures()
+		if _, err := ts.Sign(onlineSigner); err != nil {
+			panic(err)
+		}
+		tsBytes, err := ts.ToBytes(true)
+		if err != nil {
+			panic(err)
+		}
+		if err := os.WriteFile(tsPath, tsBytes, 0o644); err != nil {
 			panic(err)
 		}
 	default:
@@ -1073,8 +1153,9 @@ EOF
   fi
   echo "OK: matching lift on main removed hold(s) (single and multi-entry list); unlisted hold_sha256 not lifted"
 
-  # 19. An expired live hold (including one signed by a rotated-out key) is dropped
-  #     before sign snapshot and removed from both holds/ and holds-index on re-sign.
+  # 19. An expired live hold (including one signed by a rotated-out key) whose
+  #     bytes match the live holds index is dropped before sign snapshot and
+  #     removed from both holds/ and holds-index on re-sign.
   cp -R "${TMP_DIR}/out-carried-forward" "${TMP_DIR}/out-expired-live-hold"
   (
     cd "$DATAPLANE_DIR"
@@ -1084,6 +1165,13 @@ EOF
       "$LATEST_DIGEST" \
       "expired live hold from rotated key" \
       "${KEYS_DIR}/unknown.pem"
+    go run "${TMP_DIR}/sign_targets.go" \
+      reindex-snapshot \
+      "${TMP_DIR}/out-expired-live-hold/staging" \
+      5 \
+      "${KEYS_DIR}/online.pem" \
+      "$LATEST_DIGEST" \
+      "${TMP_DIR}/out-expired-live-hold/staging/holds/${LATEST_HEX}.json"
   )
   PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
   python3 -m http.server "$PORT" --bind 127.0.0.1 --directory "${TMP_DIR}/out-expired-live-hold" >/dev/null 2>&1 &
@@ -1242,7 +1330,119 @@ EOF
   wait "$HTTP_PID" 2>/dev/null || true
   HTTP_PID=""
 
+  # Live feed serving an indexed hold with HTTP 200 whose bytes do NOT match the
+  # live holds-index sha256 (e.g., stale shorter hold swapped by CDN) MUST fail closed.
+  MISMATCH_LIVE_HOLD_SITE="${TMP_DIR}/site-mismatch-indexed-hold"
+  cp -R "${TMP_DIR}/out-held" "$MISMATCH_LIVE_HOLD_SITE"
+  cp "${EPH_HOLDS_SHORT}/staging/holds/${LATEST_HEX}.json" "${MISMATCH_LIVE_HOLD_SITE}/staging/holds/${LATEST_HEX}.json"
+  PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
+  python3 -m http.server "$PORT" --bind 127.0.0.1 --directory "$MISMATCH_LIVE_HOLD_SITE" >/dev/null 2>&1 &
+  HTTP_PID=$!
+  sleep 1
+
+  if "${SCRIPT_DIR}/resign-staging.sh" \
+    --staging-dir "$EPH_REPO" \
+    --main-dir "$REPO_ROOT" \
+    --holds-dir "$EPH_HOLDS_EMPTY" \
+    --out-dir "${TMP_DIR}/out-should-fail-mismatch-hold" \
+    --dataplane-dir "$DATAPLANE_DIR" \
+    --online-key "${KEYS_DIR}/online.pem" \
+    --live-feed-url "http://127.0.0.1:${PORT}/staging" \
+    --require-existing-live >/dev/null 2>&1; then
+    echo "ERROR: resign-staging.sh must fail closed when an indexed live hold sha256 mismatches live holds-index" >&2
+    exit 1
+  fi
+
+  kill "$HTTP_PID" 2>/dev/null || true
+  wait "$HTTP_PID" 2>/dev/null || true
+  HTTP_PID=""
+
+  # Live feed returning HTTP 500 on N-2 holds-index.json MUST fail closed (not silently drop N-2).
+  PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
+  python3 - "$PORT" "${TMP_DIR}/out-held" <<'PY' >/dev/null 2>&1 &
+import functools, http.server, socketserver, sys
+port, directory = int(sys.argv[1]), sys.argv[2]
+class Handler(http.server.SimpleHTTPRequestHandler):
+    def do_GET(self):
+        if self.path.split("?", 1)[0] == "/staging/metadata/2.holds-index.json":
+            self.send_response(500)
+            self.end_headers()
+            self.wfile.write(b"simulated 500")
+            return
+        super().do_GET()
+    def log_message(self, *args):
+        pass
+h = functools.partial(Handler, directory=directory)
+with socketserver.TCPServer(("127.0.0.1", port), h) as httpd:
+    httpd.serve_forever()
+PY
+  HTTP_PID=$!
+  sleep 1
+
+  if "${SCRIPT_DIR}/resign-staging.sh" \
+    --staging-dir "$EPH_REPO" \
+    --main-dir "$REPO_ROOT" \
+    --holds-dir "$EPH_HOLDS_EMPTY" \
+    --out-dir "${TMP_DIR}/out-should-fail-500-n2" \
+    --dataplane-dir "$DATAPLANE_DIR" \
+    --online-key "${KEYS_DIR}/online.pem" \
+    --live-feed-url "http://127.0.0.1:${PORT}/staging" \
+    --require-existing-live >/dev/null 2>&1; then
+    echo "ERROR: resign-staging.sh must fail closed on HTTP 500 for N-2 holds-index.json" >&2
+    exit 1
+  fi
+
+  kill "$HTTP_PID" 2>/dev/null || true
+  wait "$HTTP_PID" 2>/dev/null || true
+  HTTP_PID=""
+
   rm -rf "$VERIFY_TMP"
   VERIFY_TMP=""
-  echo "OK: holds-index verification caught all tamper/retention/missing-live-hold failure modes"
+  echo "OK: holds-index verification caught all tamper/retention/mismatch/5xx failure modes"
+
+  # 22. Online key rotation: kept live snapshots signed with key A, root v2
+  #     rotates snapshot/timestamp to throwaway key B -> publish succeeds,
+  #     verifies key B on newest snapshot, and retains key-A N-1/N-2 files.
+  "$CLI_BIN" key generate-software --out "${KEYS_DIR}/online2.pem" --out-pub "${KEYS_DIR}/online2.pub.pem" >/dev/null
+  EPH_REPO_ROTATED="${TMP_DIR}/repo-online-rotated"
+  cp -R "$EPH_REPO" "$EPH_REPO_ROTATED"
+  OLD_ONLINE_KEY_ID="$(jq -r '.signed.roles.snapshot.keyids[0]' "${EPH_REPO_ROTATED}/metadata/1.root.json")"
+  "$CLI_BIN" root rotate \
+    --repo "$EPH_REPO_ROTATED" \
+    --remove-key "snapshot:${OLD_ONLINE_KEY_ID}" \
+    --remove-key "timestamp:${OLD_ONLINE_KEY_ID}" \
+    --add-key "snapshot:pub:${KEYS_DIR}/online2.pub.pem" \
+    --add-key "timestamp:pub:${KEYS_DIR}/online2.pub.pem" \
+    --sign-key "file:${KEYS_DIR}/r1.pem" \
+    --sign-key "file:${KEYS_DIR}/r2.pem" >/dev/null
+
+  PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
+  python3 -m http.server "$PORT" --bind 127.0.0.1 --directory "${TMP_DIR}/out-held-resigned" >/dev/null 2>&1 &
+  HTTP_PID=$!
+  sleep 1
+
+  "${SCRIPT_DIR}/resign-staging.sh" \
+    --staging-dir "$EPH_REPO_ROTATED" \
+    --main-dir "$REPO_ROOT" \
+    --holds-dir "$EPH_HOLDS" \
+    --out-dir "${TMP_DIR}/out-rotated-online" \
+    --dataplane-dir "$DATAPLANE_DIR" \
+    --online-key "${KEYS_DIR}/online2.pem" \
+    --live-feed-url "http://127.0.0.1:${PORT}/staging" \
+    --require-existing-live
+
+  kill "$HTTP_PID" 2>/dev/null || true
+  wait "$HTTP_PID" 2>/dev/null || true
+  HTTP_PID=""
+
+  if [[ ! -f "${TMP_DIR}/out-rotated-online/staging/metadata/5.snapshot.json" ]] || \
+     [[ ! -f "${TMP_DIR}/out-rotated-online/staging/metadata/4.snapshot.json" ]] || \
+     [[ ! -f "${TMP_DIR}/out-rotated-online/staging/metadata/3.snapshot.json" ]] || \
+     [[ ! -f "${TMP_DIR}/out-rotated-online/staging/metadata/5.holds-index.json" ]] || \
+     [[ ! -f "${TMP_DIR}/out-rotated-online/staging/metadata/4.holds-index.json" ]] || \
+     [[ ! -f "${TMP_DIR}/out-rotated-online/staging/metadata/3.holds-index.json" ]]; then
+    echo "ERROR: online key rotation publish did not produce v5 and retain N-1/N-2 snapshots and holds-index files" >&2
+    exit 1
+  fi
+  echo "OK: online key rotation (root v2 key B with retained key-A snapshots/indexes) published and verified cleanly"
 fi
