@@ -23,21 +23,26 @@ manifests under `targets/`, and digest-pinned chart archives under `charts/`) is
 committed and reviewed on `main`. Temporary soak holds (`<env>/holds/<sha256>.json`)
 live on the separate `holds` branch (see [Publishing a hold](#publishing-a-hold-single-signer)).
 
-Online metadata (`snapshot` and `timestamp`) is **never committed** to git.
+Online metadata (`snapshot`, `timestamp`, and the versioned holds index
+`metadata/<N>.holds-index.json`) is **never committed** to git.
 `.github/workflows/resign-staging.yml` runs on a daily schedule, on merges to
 `main` touching `staging/`, via `workflow_dispatch`, and via `workflow_run`
 after pushes to the `holds` branch. It validates the `holds` branch against
 `main`'s root, overlays verified active `staging/holds/<sha256>.json` files onto
-`main`'s `staging/` tree, fetches the live `timestamp.json` and recent
-`<N>.snapshot.json` files (cache-busted) to preserve strict TUF version
-monotonicity, fails closed on HTTP 404 unless an explicit `initial_publish=true`
-bootstrap dispatch is requested, re-signs `snapshot` and `timestamp` with the
+`main`'s `staging/` tree (dropping expired holds before signing), fetches the
+live `timestamp.json`, recent `<N>.snapshot.json`, and matching
+`<N>.holds-index.json` files (cache-busted) to preserve strict TUF version
+monotonicity and carry forward active live holds, fails closed on HTTP 404
+unless an explicit `initial_publish=true` bootstrap dispatch is requested,
+re-signs `snapshot` (which writes `metadata/<N>.holds-index.json` and records
+`"holds-index.json"` in `snapshot` meta) and `timestamp` with the
 `STAGING_ONLINE_SIGNING_KEY` secret in the `main`-only `staging-signing`
 environment, verifies the complete assembled feed with `allodium-release verify`,
-`release-verifier verify` (`releasetrust.Verify`), and `release-verifier render`,
-including a stateful upgrade check (with outage recovery if the live feed
-already expired), retains the previous 1–2 snapshot files across CDN cache
-transitions, and deploys the static artifact directly to GitHub Pages.
+holds-index/retention checks, `release-verifier verify` (`releasetrust.Verify`),
+and `release-verifier render`, including a stateful upgrade check (with outage
+recovery if the live feed already expired), retains the previous 1–2 snapshot
+and holds-index files (`N`, `N-1`, `N-2`) across CDN cache transitions, and
+deploys the static artifact directly to GitHub Pages.
 
 ## Publishing a hold (single signer)
 
@@ -93,9 +98,51 @@ immediately without opening a pull request or waiting for the other signer:
     time, extending a hold but never shortening or removing it.
   - **No committed holds on `main`:** `staging/holds/` must not be committed on
     `main` (`verify-staging` rejects it).
-- **Known limitation:** a hold only carries forward from the live feed for
-  digests the re-sign job probes (known targets, `holds/`, and `hold-lifts/`),
-  until the holds index covered by `snapshot` exists.
+  - **Live hold discovery via holds index:** when the live feed's snapshot lists
+    `holds-index.json`, the re-sign job reads `metadata/<N-1>.holds-index.json`
+    (verified against the live snapshot's hash and length) and probes every
+    indexed digest alongside known targets, `holds/`, and `hold-lifts/`,
+    failing closed if an indexed live hold returns HTTP 404 or its SHA-256
+    differs from the live index.
+
+### Holds index (covered by `snapshot`)
+
+To prevent a mirror, CDN, or proxy from stripping `holds/<sha256>.json` files
+in transit without forging anything, every publish writes a versioned holds
+index covered by `snapshot`:
+
+- **Snapshot meta key:** `holds-index.json` in `snapshot.signed.meta`, with:
+  - `version`: equal to `snapshot.signed.version` (`<N>`). Once published, this
+    key is permanent (TUF rejects a later snapshot that removes a previously
+    listed meta entry or rolls back its version).
+  - `length`: exact byte length of `metadata/<N>.holds-index.json`.
+  - `hashes.sha256`: lowercase hex SHA-256 of `metadata/<N>.holds-index.json`.
+- **Path and retention:** `metadata/<N>.holds-index.json` (versioned for
+  consistent snapshots; **no unversioned copy** is written). Retained for `N`,
+  `N-1`, and `N-2` alongside `metadata/<N>.snapshot.json` so clients holding a
+  CDN-cached `timestamp.json` always find the matching snapshot and holds index
+  without skew. Never committed to git.
+- **Format:** compact canonical JSON with sorted keys, written on every publish
+  even when there are no active holds:
+  ```json
+  {"schema":1,"holds":{"sha256:<manifest-sha256>":"sha256:<hold-file-bytes-sha256>"}}
+  ```
+  When no holds are active:
+  ```json
+  {"schema":1,"holds":{}}
+  ```
+  - `schema`: integer `1`.
+  - `holds`: map from manifest digest (`sha256:<64-lowercase-hex>`) to exact
+    SHA-256 of the published `holds/<manifest-sha256>.json` file bytes
+    (`sha256:<64-lowercase-hex>`).
+  - No `expires` field in the index: the signed hold file carries `expires`
+    under a `root` or `targets` key, and the index hash binds its exact bytes.
+    Expired holds are dropped before `allodium-release sign snapshot` runs.
+  - No separate signature envelope on the index: integrity and freshness come
+    from `snapshot` under the online signing key.
+- **Accepted residual risk:** a compromised online key can omit a hold from the
+  index, though it still cannot forge a hold or cause an unsigned release to be
+  applied.
 
 To publish (or extend) a staging hold as a single signer (starting from an
 up-to-date `main` checkout so `allodium-release hold` can read
@@ -153,6 +200,7 @@ digest is never pre-lifted.
 | `targets` (`metadata/<N>.targets.json`) | 2-of-3 offline targets keys | 180 days | Each release (or <= 180 days) |
 | `revocations.json` | 2-of-3 offline root keys | 180 days (staging; CLI default 30 days) | On revocation or prior to expiry |
 | `holds/<sha256>.json` | 1-of-N root or targets key | 7 days | Temporary soak hold only |
+| `holds-index` (`metadata/<N>.holds-index.json`) | Covered by `snapshot` (1-of-1 online key) | Bound to `snapshot` (30 days) | Every publish (retained for `N`, `N-1`, `N-2`) |
 | `snapshot` (`metadata/<N>.snapshot.json`) | 1-of-1 online key | 30 days | Daily |
 | `timestamp` (`metadata/timestamp.json`) | 1-of-1 online key | 7 days | Daily |
 

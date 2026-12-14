@@ -41,8 +41,8 @@ if [[ -e "${REPO_ROOT}/staging/holds" || -L "${REPO_ROOT}/staging/holds" ]]; the
   exit 1
 fi
 
-if find "${REPO_ROOT}/staging/metadata" -maxdepth 1 \( -name 'timestamp.json' -o -name 'snapshot.json' -o -name '*.snapshot.json' \) | grep -q .; then
-  echo "ERROR: online metadata (timestamp.json / snapshot.json) must not be committed in staging/metadata/" >&2
+if find "${REPO_ROOT}/staging/metadata" -maxdepth 1 \( -name 'timestamp.json' -o -name 'snapshot.json' -o -name '*.snapshot.json' -o -name 'holds-index.json' -o -name '*.holds-index.json' \) | grep -q .; then
+  echo "ERROR: online metadata (timestamp.json / snapshot.json / holds-index.json) must not be committed in staging/metadata/" >&2
   exit 1
 fi
 
@@ -147,11 +147,14 @@ import (
 	"bytes"
 	"crypto"
 	"crypto/ecdsa"
+	"crypto/sha256"
 	"crypto/x509"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
 	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/secure-systems-lab/go-securesystemslib/cjson"
@@ -275,6 +278,83 @@ func main() {
 		if err := os.WriteFile(os.Args[2], append(raw, '\n'), 0o644); err != nil {
 			panic(err)
 		}
+	case "reindex-snapshot":
+		// reindex-snapshot <feed-staging-dir> <snap-ver> <online-key-pem> <manifest-digest> <hold-file-path>
+		feedDir := os.Args[2]
+		var snapVer int64
+		if _, err := fmt.Sscanf(os.Args[3], "%d", &snapVer); err != nil {
+			panic(err)
+		}
+		onlineSigner := loadSigner(os.Args[4])
+		manifestDigest := os.Args[5]
+		holdRaw, err := os.ReadFile(os.Args[6])
+		if err != nil {
+			panic(err)
+		}
+		holdSum := sha256.Sum256(holdRaw)
+		idxBytes, err := json.Marshal(struct {
+			Schema int               `json:"schema"`
+			Holds  map[string]string `json:"holds"`
+		}{
+			Schema: 1,
+			Holds: map[string]string{
+				manifestDigest: "sha256:" + hex.EncodeToString(holdSum[:]),
+			},
+		})
+		if err != nil {
+			panic(err)
+		}
+		idxPath := filepath.Join(feedDir, "metadata", fmt.Sprintf("%d.holds-index.json", snapVer))
+		if err := os.WriteFile(idxPath, idxBytes, 0o644); err != nil {
+			panic(err)
+		}
+		snapPath := filepath.Join(feedDir, "metadata", fmt.Sprintf("%d.snapshot.json", snapVer))
+		snap, err := metadata.Snapshot().FromFile(snapPath)
+		if err != nil {
+			panic(err)
+		}
+		idxSum := sha256.Sum256(idxBytes)
+		snap.Signed.Meta["holds-index.json"] = &metadata.MetaFiles{
+			Version: snapVer,
+			Length:  int64(len(idxBytes)),
+			Hashes:  metadata.Hashes{"sha256": metadata.HexBytes(idxSum[:])},
+		}
+		snap.ClearSignatures()
+		if _, err := snap.Sign(onlineSigner); err != nil {
+			panic(err)
+		}
+		snapBytes, err := snap.ToBytes(true)
+		if err != nil {
+			panic(err)
+		}
+		if err := os.WriteFile(snapPath, snapBytes, 0o644); err != nil {
+			panic(err)
+		}
+		if err := os.WriteFile(filepath.Join(feedDir, "metadata", "snapshot.json"), snapBytes, 0o644); err != nil {
+			panic(err)
+		}
+		tsPath := filepath.Join(feedDir, "metadata", "timestamp.json")
+		ts, err := metadata.Timestamp().FromFile(tsPath)
+		if err != nil {
+			panic(err)
+		}
+		snapSum := sha256.Sum256(snapBytes)
+		ts.Signed.Meta["snapshot.json"] = &metadata.MetaFiles{
+			Version: snapVer,
+			Length:  int64(len(snapBytes)),
+			Hashes:  metadata.Hashes{"sha256": metadata.HexBytes(snapSum[:])},
+		}
+		ts.ClearSignatures()
+		if _, err := ts.Sign(onlineSigner); err != nil {
+			panic(err)
+		}
+		tsBytes, err := ts.ToBytes(true)
+		if err != nil {
+			panic(err)
+		}
+		if err := os.WriteFile(tsPath, tsBytes, 0o644); err != nil {
+			panic(err)
+		}
 	default:
 		panic("unknown mode: " + mode)
 	}
@@ -325,6 +405,16 @@ GOEOF
   wait "$HTTP_PID" 2>/dev/null || true
   HTTP_PID=""
 
+  if [[ ! -f "${TMP_DIR}/out-v1/staging/metadata/1.holds-index.json" ]] || [[ -e "${TMP_DIR}/out-v1/staging/metadata/holds-index.json" ]]; then
+    echo "ERROR: expected versioned 1.holds-index.json and no unversioned holds-index.json in initial publish" >&2
+    exit 1
+  fi
+  if [[ "$(cat "${TMP_DIR}/out-v1/staging/metadata/1.holds-index.json")" != '{"schema":1,"holds":{}}' ]]; then
+    echo "ERROR: expected empty holds index JSON in initial publish, got: $(cat "${TMP_DIR}/out-v1/staging/metadata/1.holds-index.json")" >&2
+    exit 1
+  fi
+  echo "OK: initial empty feed published versioned 1.holds-index.json covered by snapshot v1"
+
   # 3. Expired-feed recovery: backdate live timestamp to 24h in the past, serve over HTTP,
   #    and verify resign-staging.sh recovers to v2 (retaining 1.snapshot.json) without failing.
   cp -R "${TMP_DIR}/out-v1" "${TMP_DIR}/out-expired-live"
@@ -362,7 +452,11 @@ GOEOF
     echo "ERROR: expected both 1.snapshot.json and 2.snapshot.json to be retained" >&2
     exit 1
   fi
-  echo "OK: expired live feed recovered cleanly to v2 with previous snapshot retained"
+  if [[ ! -f "${TMP_DIR}/out-recovered/staging/metadata/1.holds-index.json" || ! -f "${TMP_DIR}/out-recovered/staging/metadata/2.holds-index.json" ]]; then
+    echo "ERROR: expected both 1.holds-index.json and 2.holds-index.json to be retained" >&2
+    exit 1
+  fi
+  echo "OK: expired live feed recovered cleanly to v2 with previous snapshot and holds-index retained"
 
   kill "$HTTP_PID" 2>/dev/null || true
   wait "$HTTP_PID" 2>/dev/null || true
@@ -432,6 +526,15 @@ GOEOF
     echo "ERROR: expected verified active hold to be published in assembled feed" >&2
     exit 1
   fi
+  HELD_FILE_SHA="sha256:$(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "${TMP_DIR}/out-held/staging/holds/${LATEST_HEX}.json")"
+  if [[ "$(jq -r --arg d "$LATEST_DIGEST" '.holds[$d] // empty' "${TMP_DIR}/out-held/staging/metadata/3.holds-index.json")" != "$HELD_FILE_SHA" ]]; then
+    echo "ERROR: expected 3.holds-index.json to map ${LATEST_DIGEST} -> ${HELD_FILE_SHA}" >&2
+    exit 1
+  fi
+  if [[ ! -f "${TMP_DIR}/out-held/staging/metadata/1.holds-index.json" || ! -f "${TMP_DIR}/out-held/staging/metadata/2.holds-index.json" || ! -f "${TMP_DIR}/out-held/staging/metadata/3.holds-index.json" ]]; then
+    echo "ERROR: expected holds-index files for N, N-1, N-2 (3, 2, 1) to be retained" >&2
+    exit 1
+  fi
   set +e
   HELD_VERIFY_JSON="$("$VERIFIER_BIN" verify \
     --feed-dir "${TMP_DIR}/out-held/staging" \
@@ -486,7 +589,15 @@ GOEOF
     echo "ERROR: subsequent re-sign did not preserve active hold or bump timestamp to v4" >&2
     exit 1
   fi
-  echo "OK: subsequent re-sign preserved active hold and bumped version to v4"
+  if [[ ! -f "${TMP_DIR}/out-held-resigned/staging/metadata/4.holds-index.json" || ! -f "${TMP_DIR}/out-held-resigned/staging/metadata/3.holds-index.json" || ! -f "${TMP_DIR}/out-held-resigned/staging/metadata/2.holds-index.json" || -e "${TMP_DIR}/out-held-resigned/staging/metadata/1.holds-index.json" ]]; then
+    echo "ERROR: expected holds-index retention window N, N-1, N-2 (4, 3, 2) and pruning of N-3 (1)" >&2
+    exit 1
+  fi
+  if [[ "$(jq -r --arg d "$LATEST_DIGEST" '.holds[$d] // empty' "${TMP_DIR}/out-held-resigned/staging/metadata/4.holds-index.json")" != "$HELD_FILE_SHA" ]]; then
+    echo "ERROR: expected 4.holds-index.json to preserve ${LATEST_DIGEST} -> ${HELD_FILE_SHA}" >&2
+    exit 1
+  fi
+  echo "OK: subsequent re-sign preserved active hold, bumped version to v4, and retained N/N-1/N-2 holds-index files"
 
   # 8. Single-signer root key hold is also accepted.
   HOLD_ROOT_REPO="${TMP_DIR}/hold-root-repo"
@@ -790,7 +901,63 @@ GOEOF
     echo "ERROR: deleting a live hold from holds branch must not remove it from published feed" >&2
     exit 1
   fi
-  echo "OK: deleting a live hold on holds branch carried it forward in published feed"
+  if [[ "$(jq -r --arg d "$LATEST_DIGEST" '.holds[$d] // empty' "${TMP_DIR}/out-carried-forward/staging/metadata/5.holds-index.json")" != "$HELD_FILE_SHA" ]]; then
+    echo "ERROR: carried-forward hold missing from 5.holds-index.json" >&2
+    exit 1
+  fi
+  echo "OK: deleting a live hold on holds branch carried it forward in published feed and holds-index"
+
+  # 16b. Live holds index discovers and carries forward holds even for digests
+  #      not present in targets/, holds/, or hold-lifts/.
+  EXTRA_HEX="2222222222222222222222222222222222222222222222222222222222222222"
+  EXTRA_DIGEST="sha256:${EXTRA_HEX}"
+  EPH_HOLDS_EXTRA="${TMP_DIR}/holds-extra-digest"
+  mkdir -p "${EPH_HOLDS_EXTRA}/.github/workflows" "${EPH_HOLDS_EXTRA}/staging/holds"
+  cp "${REPO_ROOT}/.github/workflows/holds-publish.yml" "${EPH_HOLDS_EXTRA}/.github/workflows/holds-publish.yml"
+  (
+    cd "$DATAPLANE_DIR"
+    go run "${TMP_DIR}/sign_targets.go" \
+      sign-raw-hold \
+      "${EPH_HOLDS_EXTRA}/staging/holds/${EXTRA_HEX}.json" \
+      "$EXTRA_DIGEST" \
+      "hold on non-target digest" \
+      "${KEYS_DIR}/t1.pem"
+  )
+  EXTRA_HOLD_SHA="sha256:$(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "${EPH_HOLDS_EXTRA}/staging/holds/${EXTRA_HEX}.json")"
+
+  "${SCRIPT_DIR}/resign-staging.sh" \
+    --staging-dir "$EPH_REPO" \
+    --main-dir "$REPO_ROOT" \
+    --holds-dir "$EPH_HOLDS_EXTRA" \
+    --out-dir "${TMP_DIR}/out-extra-published" \
+    --dataplane-dir "$DATAPLANE_DIR" \
+    --online-key "${KEYS_DIR}/online.pem" \
+    --live-feed-url ""
+
+  PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
+  python3 -m http.server "$PORT" --bind 127.0.0.1 --directory "${TMP_DIR}/out-extra-published" >/dev/null 2>&1 &
+  HTTP_PID=$!
+  sleep 1
+
+  "${SCRIPT_DIR}/resign-staging.sh" \
+    --staging-dir "$EPH_REPO" \
+    --main-dir "$REPO_ROOT" \
+    --holds-dir "$EPH_HOLDS_EMPTY" \
+    --out-dir "${TMP_DIR}/out-extra-carried" \
+    --dataplane-dir "$DATAPLANE_DIR" \
+    --online-key "${KEYS_DIR}/online.pem" \
+    --live-feed-url "http://127.0.0.1:${PORT}/staging" \
+    --require-existing-live
+
+  kill "$HTTP_PID" 2>/dev/null || true
+  wait "$HTTP_PID" 2>/dev/null || true
+  HTTP_PID=""
+
+  if [[ ! -f "${TMP_DIR}/out-extra-carried/staging/holds/${EXTRA_HEX}.json" ]] || [[ "$(jq -r --arg d "$EXTRA_DIGEST" '.holds[$d] // empty' "${TMP_DIR}/out-extra-carried/staging/metadata/2.holds-index.json")" != "$EXTRA_HOLD_SHA" ]]; then
+    echo "ERROR: live holds-index failed to carry forward non-target digest hold" >&2
+    exit 1
+  fi
+  echo "OK: live holds-index carried forward non-target digest hold after deletion from holds branch"
 
   # 17. Two holds for one digest: later expires wins (can extend, cannot shorten).
   EPH_HOLDS_SHORT="${TMP_DIR}/holds-short-3d"
@@ -856,8 +1023,8 @@ GOEOF
   fi
   echo "OK: two holds for one digest keep the later expiry (extend allowed, shorten refused)"
 
-  # 18. Two-person lift on main removes exact matching hold_sha256; lift for different
-  #     hold_sha256 does NOT remove the hold.
+  # 18. Lift file on main removes exact matching hold_sha256 from both holds/ and holds-index;
+  #     lift for different hold_sha256 does NOT remove the hold.
   LIVE_HOLD_SHA="sha256:$(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "${TMP_DIR}/out-carried-forward/staging/holds/${LATEST_HEX}.json")"
 
   EPH_REPO_WRONG_LIFT="${TMP_DIR}/repo-wrong-lift"
@@ -893,6 +1060,10 @@ EOF
     echo "ERROR: lift for a different hold_sha256 must not remove the hold" >&2
     exit 1
   fi
+  if [[ "$(jq -r --arg d "$LATEST_DIGEST" '.holds[$d] // empty' "${TMP_DIR}/out-wrong-lift/staging/metadata/6.holds-index.json")" != "$LIVE_HOLD_SHA" ]]; then
+    echo "ERROR: lift for a different hold_sha256 must not remove the hold from holds-index" >&2
+    exit 1
+  fi
 
   EPH_REPO_MATCH_LIFT="${TMP_DIR}/repo-match-lift"
   cp -R "$EPH_REPO" "$EPH_REPO_MATCH_LIFT"
@@ -904,7 +1075,7 @@ EOF
   "hold_sha256": [
     "${LIVE_HOLD_SHA}"
   ],
-  "reason": "two-person lift after investigation"
+  "reason": "lift after investigation"
 }
 EOF
 
@@ -923,7 +1094,11 @@ EOF
   HTTP_PID=""
 
   if [[ -e "${TMP_DIR}/out-lifted/staging/holds/${LATEST_HEX}.json" ]]; then
-    echo "ERROR: matching two-person lift on main must remove the hold from published feed" >&2
+    echo "ERROR: matching lift on main must remove the hold from published feed" >&2
+    exit 1
+  fi
+  if [[ "$(cat "${TMP_DIR}/out-lifted/staging/metadata/6.holds-index.json")" != '{"schema":1,"holds":{}}' ]]; then
+    echo "ERROR: matching lift on main must remove the hold from 6.holds-index.json, got: $(cat "${TMP_DIR}/out-lifted/staging/metadata/6.holds-index.json")" >&2
     exit 1
   fi
   if [[ -e "${TMP_DIR}/out-lifted/staging/hold-lifts" ]]; then
@@ -978,7 +1153,9 @@ EOF
   fi
   echo "OK: matching lift on main removed hold(s) (single and multi-entry list); unlisted hold_sha256 not lifted"
 
-  # 19. An expired live hold drops off automatically on re-sign.
+  # 19. An expired live hold (including one signed by a rotated-out key) whose
+  #     bytes match the live holds index is dropped before sign snapshot and
+  #     removed from both holds/ and holds-index on re-sign.
   cp -R "${TMP_DIR}/out-carried-forward" "${TMP_DIR}/out-expired-live-hold"
   (
     cd "$DATAPLANE_DIR"
@@ -986,8 +1163,15 @@ EOF
       sign-expired-hold \
       "${TMP_DIR}/out-expired-live-hold/staging/holds/${LATEST_HEX}.json" \
       "$LATEST_DIGEST" \
-      "expired live hold" \
-      "${KEYS_DIR}/t1.pem"
+      "expired live hold from rotated key" \
+      "${KEYS_DIR}/unknown.pem"
+    go run "${TMP_DIR}/sign_targets.go" \
+      reindex-snapshot \
+      "${TMP_DIR}/out-expired-live-hold/staging" \
+      5 \
+      "${KEYS_DIR}/online.pem" \
+      "$LATEST_DIGEST" \
+      "${TMP_DIR}/out-expired-live-hold/staging/holds/${LATEST_HEX}.json"
   )
   PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
   python3 -m http.server "$PORT" --bind 127.0.0.1 --directory "${TMP_DIR}/out-expired-live-hold" >/dev/null 2>&1 &
@@ -997,7 +1181,7 @@ EOF
   "${SCRIPT_DIR}/resign-staging.sh" \
     --staging-dir "$EPH_REPO" \
     --main-dir "$REPO_ROOT" \
-    --holds-dir "$EPH_HOLDS_EMPTY" \
+    --holds-dir "$EPH_HOLDS_EXP_UNKNOWN" \
     --out-dir "${TMP_DIR}/out-expired-dropped" \
     --dataplane-dir "$DATAPLANE_DIR" \
     --online-key "${KEYS_DIR}/online.pem" \
@@ -1012,9 +1196,13 @@ EOF
     echo "ERROR: expired live hold must drop off on re-sign" >&2
     exit 1
   fi
-  echo "OK: expired live hold dropped off cleanly on re-sign"
+  if [[ "$(cat "${TMP_DIR}/out-expired-dropped/staging/metadata/6.holds-index.json")" != '{"schema":1,"holds":{}}' ]]; then
+    echo "ERROR: expired live hold must be removed from 6.holds-index.json, got: $(cat "${TMP_DIR}/out-expired-dropped/staging/metadata/6.holds-index.json")" >&2
+    exit 1
+  fi
+  echo "OK: expired live/branch hold (even from rotated-out key) dropped before signing and cleared from holds-index"
 
-  # 20. verify_committed.go rejects staging/holds/ on main and validates staging/hold-lifts/ shape.
+  # 20. verify_committed.go rejects staging/holds/ and online metadata on main and validates staging/hold-lifts/ shape.
   VERIFY_TMP="$(mktemp -d "${DATAPLANE_DIR}/.verify_main_rules.XXXXXX")"
   cp "${SCRIPT_DIR}/verify_committed.go" "${VERIFY_TMP}/main.go"
 
@@ -1024,6 +1212,20 @@ EOF
   cp "${HOLD_SIGN_REPO}/holds/${LATEST_HEX}.json" "${EPH_REPO_WITH_HOLDS}/holds/${LATEST_HEX}.json"
   if (cd "$DATAPLANE_DIR" && CGO_ENABLED=0 go run "./$(basename "$VERIFY_TMP")" -repo "$EPH_REPO_WITH_HOLDS" -channel stable -min-sequence 1 >/dev/null 2>&1); then
     echo "ERROR: verify_committed.go must reject committed holds/ on main" >&2
+    exit 1
+  fi
+
+  EPH_REPO_WITH_INDEX="${TMP_DIR}/repo-committed-holds-index"
+  cp -R "$EPH_REPO" "$EPH_REPO_WITH_INDEX"
+  printf '{"schema":1,"holds":{}}' > "${EPH_REPO_WITH_INDEX}/metadata/1.holds-index.json"
+  if (cd "$DATAPLANE_DIR" && CGO_ENABLED=0 go run "./$(basename "$VERIFY_TMP")" -repo "$EPH_REPO_WITH_INDEX" -channel stable -min-sequence 1 >/dev/null 2>&1); then
+    echo "ERROR: verify_committed.go must reject committed <N>.holds-index.json on main" >&2
+    exit 1
+  fi
+  rm -f "${EPH_REPO_WITH_INDEX}/metadata/1.holds-index.json"
+  printf '{"schema":1,"holds":{}}' > "${EPH_REPO_WITH_INDEX}/metadata/holds-index.json"
+  if (cd "$DATAPLANE_DIR" && CGO_ENABLED=0 go run "./$(basename "$VERIFY_TMP")" -repo "$EPH_REPO_WITH_INDEX" -channel stable -min-sequence 1 >/dev/null 2>&1); then
+    echo "ERROR: verify_committed.go must reject committed holds-index.json on main" >&2
     exit 1
   fi
 
@@ -1072,7 +1274,271 @@ EOF
     echo "ERROR: verify_committed.go must reject duplicate hold_sha256 entries in hold-lifts/ on main" >&2
     exit 1
   fi
+  echo "OK: main verification rejects committed holds/, online metadata, and malformed hold-lifts/"
+
+  # 21. Published holds-index verification catches missing/extra holds, index tampering,
+  #     missing retained N-1 index, bad retained snapshot signature, unexpected unversioned index,
+  #     and missing/mismatched indexed live holds.
+  for tamper_case in missing-hold extra-hold tampered-index missing-prev-index bad-prev-snap-sig unversioned-index; do
+    BAD_FEED="${TMP_DIR}/feed-bad-${tamper_case}"
+    cp -R "${TMP_DIR}/out-held/staging" "$BAD_FEED"
+    case "$tamper_case" in
+      missing-hold)
+        rm -f "${BAD_FEED}/holds/${LATEST_HEX}.json"
+        ;;
+      extra-hold)
+        cp "${EPH_HOLDS_EXTRA}/staging/holds/${EXTRA_HEX}.json" "${BAD_FEED}/holds/${EXTRA_HEX}.json"
+        ;;
+      tampered-index)
+        printf '{"schema":1,"holds":{}}' > "${BAD_FEED}/metadata/3.holds-index.json"
+        ;;
+      missing-prev-index)
+        rm -f "${BAD_FEED}/metadata/2.holds-index.json"
+        ;;
+      bad-prev-snap-sig)
+        jq '.signatures[0].sig = "0000000000000000000000000000000000000000000000000000000000000000"' "${BAD_FEED}/metadata/2.snapshot.json" > "${BAD_FEED}/metadata/2.snapshot.json.tmp"
+        mv "${BAD_FEED}/metadata/2.snapshot.json.tmp" "${BAD_FEED}/metadata/2.snapshot.json"
+        ;;
+      unversioned-index)
+        cp "${BAD_FEED}/metadata/3.holds-index.json" "${BAD_FEED}/metadata/holds-index.json"
+        ;;
+    esac
+    if (cd "$DATAPLANE_DIR" && CGO_ENABLED=0 go run "./$(basename "$VERIFY_TMP")" -verify-holds-index "$BAD_FEED" -pinned-root "${BAD_FEED}/metadata/1.root.json" >/dev/null 2>&1); then
+      echo "ERROR: verify_committed.go -verify-holds-index must fail on ${tamper_case}" >&2
+      exit 1
+    fi
+  done
+
+  # Live feed advertising a hold in its index whose hold file returns 404 MUST fail closed.
+  MISSING_LIVE_HOLD_SITE="${TMP_DIR}/site-missing-indexed-hold"
+  cp -R "${TMP_DIR}/out-held" "$MISSING_LIVE_HOLD_SITE"
+  rm -f "${MISSING_LIVE_HOLD_SITE}/staging/holds/${LATEST_HEX}.json"
+  PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
+  python3 -m http.server "$PORT" --bind 127.0.0.1 --directory "$MISSING_LIVE_HOLD_SITE" >/dev/null 2>&1 &
+  HTTP_PID=$!
+  sleep 1
+
+  if "${SCRIPT_DIR}/resign-staging.sh" \
+    --staging-dir "$EPH_REPO" \
+    --main-dir "$REPO_ROOT" \
+    --holds-dir "$EPH_HOLDS_EMPTY" \
+    --out-dir "${TMP_DIR}/out-should-fail-404-hold" \
+    --dataplane-dir "$DATAPLANE_DIR" \
+    --online-key "${KEYS_DIR}/online.pem" \
+    --live-feed-url "http://127.0.0.1:${PORT}/staging" \
+    --require-existing-live >/dev/null 2>&1; then
+    echo "ERROR: resign-staging.sh must fail closed when an indexed live hold returns HTTP 404" >&2
+    exit 1
+  fi
+
+  kill "$HTTP_PID" 2>/dev/null || true
+  wait "$HTTP_PID" 2>/dev/null || true
+  HTTP_PID=""
+
+  # Live feed serving an indexed hold with HTTP 200 whose bytes do NOT match the
+  # live holds-index sha256 (e.g., stale shorter hold swapped by CDN) MUST fail closed.
+  MISMATCH_LIVE_HOLD_SITE="${TMP_DIR}/site-mismatch-indexed-hold"
+  cp -R "${TMP_DIR}/out-held" "$MISMATCH_LIVE_HOLD_SITE"
+  cp "${EPH_HOLDS_SHORT}/staging/holds/${LATEST_HEX}.json" "${MISMATCH_LIVE_HOLD_SITE}/staging/holds/${LATEST_HEX}.json"
+  PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
+  python3 -m http.server "$PORT" --bind 127.0.0.1 --directory "$MISMATCH_LIVE_HOLD_SITE" >/dev/null 2>&1 &
+  HTTP_PID=$!
+  sleep 1
+
+  if "${SCRIPT_DIR}/resign-staging.sh" \
+    --staging-dir "$EPH_REPO" \
+    --main-dir "$REPO_ROOT" \
+    --holds-dir "$EPH_HOLDS_EMPTY" \
+    --out-dir "${TMP_DIR}/out-should-fail-mismatch-hold" \
+    --dataplane-dir "$DATAPLANE_DIR" \
+    --online-key "${KEYS_DIR}/online.pem" \
+    --live-feed-url "http://127.0.0.1:${PORT}/staging" \
+    --require-existing-live >/dev/null 2>&1; then
+    echo "ERROR: resign-staging.sh must fail closed when an indexed live hold sha256 mismatches live holds-index" >&2
+    exit 1
+  fi
+
+  kill "$HTTP_PID" 2>/dev/null || true
+  wait "$HTTP_PID" 2>/dev/null || true
+  HTTP_PID=""
+
+  # Live feed returning HTTP 500 on N-2 holds-index.json MUST fail closed (not silently drop N-2).
+  PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
+  python3 - "$PORT" "${TMP_DIR}/out-held" <<'PY' >/dev/null 2>&1 &
+import functools, http.server, socketserver, sys
+port, directory = int(sys.argv[1]), sys.argv[2]
+class Handler(http.server.SimpleHTTPRequestHandler):
+    def do_GET(self):
+        if self.path.split("?", 1)[0] == "/staging/metadata/2.holds-index.json":
+            self.send_response(500)
+            self.end_headers()
+            self.wfile.write(b"simulated 500")
+            return
+        super().do_GET()
+    def log_message(self, *args):
+        pass
+h = functools.partial(Handler, directory=directory)
+with socketserver.TCPServer(("127.0.0.1", port), h) as httpd:
+    httpd.serve_forever()
+PY
+  HTTP_PID=$!
+  sleep 1
+
+  if "${SCRIPT_DIR}/resign-staging.sh" \
+    --staging-dir "$EPH_REPO" \
+    --main-dir "$REPO_ROOT" \
+    --holds-dir "$EPH_HOLDS_EMPTY" \
+    --out-dir "${TMP_DIR}/out-should-fail-500-n2" \
+    --dataplane-dir "$DATAPLANE_DIR" \
+    --online-key "${KEYS_DIR}/online.pem" \
+    --live-feed-url "http://127.0.0.1:${PORT}/staging" \
+    --require-existing-live >/dev/null 2>&1; then
+    echo "ERROR: resign-staging.sh must fail closed on HTTP 500 for N-2 holds-index.json" >&2
+    exit 1
+  fi
+
+  kill "$HTTP_PID" 2>/dev/null || true
+  wait "$HTTP_PID" 2>/dev/null || true
+  HTTP_PID=""
+
   rm -rf "$VERIFY_TMP"
   VERIFY_TMP=""
-  echo "OK: main verification rejects committed holds/ and validates hold-lifts/ schema"
+  echo "OK: holds-index verification caught all tamper/retention/mismatch/5xx failure modes"
+
+  # 22. Online key rotation: kept live snapshots signed with key A, root v2
+  #     rotates snapshot/timestamp to throwaway key B -> publish succeeds,
+  #     verifies key B on newest snapshot, and retains key-A N-1/N-2 files.
+  "$CLI_BIN" key generate-software --out "${KEYS_DIR}/online2.pem" --out-pub "${KEYS_DIR}/online2.pub.pem" >/dev/null
+  EPH_REPO_ROTATED="${TMP_DIR}/repo-online-rotated"
+  cp -R "$EPH_REPO" "$EPH_REPO_ROTATED"
+  OLD_ONLINE_KEY_ID="$(jq -r '.signed.roles.snapshot.keyids[0]' "${EPH_REPO_ROTATED}/metadata/1.root.json")"
+  "$CLI_BIN" root rotate \
+    --repo "$EPH_REPO_ROTATED" \
+    --remove-key "snapshot:${OLD_ONLINE_KEY_ID}" \
+    --remove-key "timestamp:${OLD_ONLINE_KEY_ID}" \
+    --add-key "snapshot:pub:${KEYS_DIR}/online2.pub.pem" \
+    --add-key "timestamp:pub:${KEYS_DIR}/online2.pub.pem" \
+    --sign-key "file:${KEYS_DIR}/r1.pem" \
+    --sign-key "file:${KEYS_DIR}/r2.pem" >/dev/null
+
+  PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
+  python3 -m http.server "$PORT" --bind 127.0.0.1 --directory "${TMP_DIR}/out-held-resigned" >/dev/null 2>&1 &
+  HTTP_PID=$!
+  sleep 1
+
+  "${SCRIPT_DIR}/resign-staging.sh" \
+    --staging-dir "$EPH_REPO_ROTATED" \
+    --main-dir "$REPO_ROOT" \
+    --holds-dir "$EPH_HOLDS" \
+    --out-dir "${TMP_DIR}/out-rotated-online" \
+    --dataplane-dir "$DATAPLANE_DIR" \
+    --online-key "${KEYS_DIR}/online2.pem" \
+    --live-feed-url "http://127.0.0.1:${PORT}/staging" \
+    --require-existing-live
+
+  kill "$HTTP_PID" 2>/dev/null || true
+  wait "$HTTP_PID" 2>/dev/null || true
+  HTTP_PID=""
+
+  if [[ ! -f "${TMP_DIR}/out-rotated-online/staging/metadata/5.snapshot.json" ]] || \
+     [[ ! -f "${TMP_DIR}/out-rotated-online/staging/metadata/4.snapshot.json" ]] || \
+     [[ ! -f "${TMP_DIR}/out-rotated-online/staging/metadata/3.snapshot.json" ]] || \
+     [[ ! -f "${TMP_DIR}/out-rotated-online/staging/metadata/5.holds-index.json" ]] || \
+     [[ ! -f "${TMP_DIR}/out-rotated-online/staging/metadata/4.holds-index.json" ]] || \
+     [[ ! -f "${TMP_DIR}/out-rotated-online/staging/metadata/3.holds-index.json" ]]; then
+    echo "ERROR: online key rotation publish did not produce v5 and retain N-1/N-2 snapshots and holds-index files" >&2
+    exit 1
+  fi
+  echo "OK: online key rotation (root v2 key B with retained key-A snapshots/indexes) published and verified cleanly"
+
+  # 23. Root rollback (live has 2.root.json, committed tree reverted to v1 only)
+  #     and junk/mismatched live root (HTTP 200) MUST both fail closed.
+  PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
+  python3 -m http.server "$PORT" --bind 127.0.0.1 --directory "${TMP_DIR}/out-rotated-online" >/dev/null 2>&1 &
+  HTTP_PID=$!
+  sleep 1
+
+  if "${SCRIPT_DIR}/resign-staging.sh" \
+    --staging-dir "$EPH_REPO" \
+    --main-dir "$REPO_ROOT" \
+    --holds-dir "$EPH_HOLDS" \
+    --out-dir "${TMP_DIR}/out-should-fail-root-rollback" \
+    --dataplane-dir "$DATAPLANE_DIR" \
+    --online-key "${KEYS_DIR}/online.pem" \
+    --live-feed-url "http://127.0.0.1:${PORT}/staging" \
+    --require-existing-live >/dev/null 2>&1; then
+    echo "ERROR: resign-staging.sh must fail closed when live feed has a higher root version missing from committed tree" >&2
+    exit 1
+  fi
+
+  kill "$HTTP_PID" 2>/dev/null || true
+  wait "$HTTP_PID" 2>/dev/null || true
+  HTTP_PID=""
+
+  JUNK_ROOT_SITE="${TMP_DIR}/site-junk-live-root"
+  cp -R "${TMP_DIR}/out-v1" "$JUNK_ROOT_SITE"
+  printf '{"junk":true}\n' > "${JUNK_ROOT_SITE}/staging/metadata/1.root.json"
+  PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
+  python3 -m http.server "$PORT" --bind 127.0.0.1 --directory "$JUNK_ROOT_SITE" >/dev/null 2>&1 &
+  HTTP_PID=$!
+  sleep 1
+
+  if "${SCRIPT_DIR}/resign-staging.sh" \
+    --staging-dir "$EPH_REPO" \
+    --main-dir "$REPO_ROOT" \
+    --holds-dir "$EPH_HOLDS_EMPTY" \
+    --out-dir "${TMP_DIR}/out-should-fail-junk-root" \
+    --dataplane-dir "$DATAPLANE_DIR" \
+    --online-key "${KEYS_DIR}/online.pem" \
+    --live-feed-url "http://127.0.0.1:${PORT}/staging" \
+    --require-existing-live >/dev/null 2>&1; then
+    echo "ERROR: resign-staging.sh must fail closed when live root bytes differ from committed root" >&2
+    exit 1
+  fi
+
+  kill "$HTTP_PID" 2>/dev/null || true
+  wait "$HTTP_PID" 2>/dev/null || true
+  HTTP_PID=""
+  echo "OK: root rollback and mismatched/junk live root both failed closed"
+
+  # 24. Pre-sign prune: a hold accepted by verify-holds that expires before
+  #     allodium-release sign snapshot is dropped before signing and publish succeeds.
+  EPH_HOLDS_EXPIRING="${TMP_DIR}/holds-expiring-mid-run"
+  mkdir -p "${EPH_HOLDS_EXPIRING}/.github/workflows" "${EPH_HOLDS_EXPIRING}/staging/holds"
+  cp "${REPO_ROOT}/.github/workflows/holds-publish.yml" "${EPH_HOLDS_EXPIRING}/.github/workflows/holds-publish.yml"
+  (
+    cd "$DATAPLANE_DIR"
+    go run "${TMP_DIR}/sign_targets.go" \
+      sign-custom-hold \
+      "${EPH_HOLDS_EXPIRING}/staging/holds/${LATEST_HEX}.json" \
+      "$LATEST_DIGEST" \
+      "hold expiring between verify-holds and sign snapshot" \
+      "${KEYS_DIR}/t1.pem" \
+      0 \
+      15
+  )
+
+  PRESIGN_LOG="$(RESIGN_PRE_SIGN_SLEEP_SEC=16 "${SCRIPT_DIR}/resign-staging.sh" \
+    --staging-dir "$EPH_REPO" \
+    --main-dir "$REPO_ROOT" \
+    --holds-dir "$EPH_HOLDS_EXPIRING" \
+    --out-dir "${TMP_DIR}/out-presign-expired" \
+    --dataplane-dir "$DATAPLANE_DIR" \
+    --online-key "${KEYS_DIR}/online.pem" \
+    --live-feed-url "")"
+  printf '%s\n' "$PRESIGN_LOG"
+
+  if [[ "$PRESIGN_LOG" != *"published_staging=1"* ]]; then
+    echo "ERROR: expected verify-holds to accept short-lived hold before mid-run expiry" >&2
+    exit 1
+  fi
+  if [[ "$PRESIGN_LOG" != *"Dropped 1 expired hold(s) prior to snapshot signing"* ]]; then
+    echo "ERROR: expected pre-sign prune to drop the mid-run expired hold" >&2
+    exit 1
+  fi
+  if [[ -e "${TMP_DIR}/out-presign-expired/staging/holds" ]] || [[ "$(cat "${TMP_DIR}/out-presign-expired/staging/metadata/1.holds-index.json")" != '{"schema":1,"holds":{}}' ]]; then
+    echo "ERROR: mid-run expired hold must be absent from holds/ and 1.holds-index.json" >&2
+    exit 1
+  fi
+  echo "OK: hold expiring between verify-holds and sign snapshot was pruned cleanly and publish succeeded"
 fi

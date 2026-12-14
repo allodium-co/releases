@@ -28,9 +28,10 @@ import (
 )
 
 const (
-	maxHoldFileBytes = 64 * 1024
-	maxHoldDuration  = 7 * 24 * time.Hour
-	maxHoldClockSkew = 5 * time.Minute
+	maxHoldFileBytes  = 64 * 1024
+	maxHoldDuration   = 7 * 24 * time.Hour
+	maxHoldClockSkew  = 5 * time.Minute
+	holdsIndexMetaKey = "holds-index.json"
 )
 
 var (
@@ -55,6 +56,7 @@ func main() {
 	skipInvalidHolds := flag.Bool("skip-invalid", false, "skip invalid entries on holds branch with ::error:: annotations instead of failing the walk")
 	verifyHeldFeed := flag.String("verify-release-held", "", "feed directory to verify release-verifier PollOnce reports held")
 	expectedHeldDigest := flag.String("expected-held-digest", "", "expected held manifest digest (sha256:...) for -verify-release-held")
+	verifyHoldsIndexFeed := flag.String("verify-holds-index", "", "assembled feed directory to verify snapshot holds-index.json and retained snapshot/index versions")
 	flag.Parse()
 
 	if strings.TrimSpace(*holdsDir) != "" {
@@ -65,6 +67,14 @@ func main() {
 		}
 		if err := verifyHoldsBranch(*holdsDir, *liveHoldsDir, *mainDir, *stagingDirOverride, *allowedTriggerWorkflow, *outActiveStagingHolds, policy); err != nil {
 			fmt.Fprintf(os.Stderr, "holds branch verification failed: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
+
+	if strings.TrimSpace(*verifyHoldsIndexFeed) != "" {
+		if err := verifyPublishedHoldsIndex(*verifyHoldsIndexFeed, *pinnedRootPath); err != nil {
+			fmt.Fprintf(os.Stderr, "published holds index verification failed: %v\n", err)
 			os.Exit(1)
 		}
 		return
@@ -237,6 +247,10 @@ func verifyCommittedRepo(repoDir, pinnedPath, channelStr string, minSeq int64) e
 		return err
 	}
 
+	if err := rejectCommittedOnlineMetadata(metaDir); err != nil {
+		return err
+	}
+
 	if err := rejectCommittedHolds(repoDir); err != nil {
 		return err
 	}
@@ -261,18 +275,29 @@ func verifyCommittedRepo(repoDir, pinnedPath, channelStr string, minSeq int64) e
 }
 
 func verifyRootChain(metaDir, pinnedPath string, now time.Time) (*trustedmetadata.TrustedMetadata, string, error) {
+	tm, _, latestPath, err := verifyRootChainHistory(metaDir, pinnedPath, now)
+	return tm, latestPath, err
+}
+
+func verifyRootChainHistory(metaDir, pinnedPath string, now time.Time) (*trustedmetadata.TrustedMetadata, []*metadata.Metadata[metadata.RootType], string, error) {
 	if pinnedPath == "" {
 		pinnedPath = filepath.Join(metaDir, "1.root.json")
 	}
 	pinnedBytes, err := os.ReadFile(pinnedPath)
 	if err != nil {
-		return nil, "", fmt.Errorf("read pinned root %s: %w", pinnedPath, err)
+		return nil, nil, "", fmt.Errorf("read pinned root %s: %w", pinnedPath, err)
 	}
 	tm, err := trustedmetadata.New(pinnedBytes)
 	if err != nil {
-		return nil, "", fmt.Errorf("verify pinned root: %w", err)
+		return nil, nil, "", fmt.Errorf("verify pinned root: %w", err)
 	}
 	tm.RefTime = now
+
+	pinnedParsed, err := metadata.Root().FromBytes(pinnedBytes)
+	if err != nil {
+		return nil, nil, "", fmt.Errorf("parse pinned root: %w", err)
+	}
+	history := []*metadata.Metadata[metadata.RootType]{pinnedParsed}
 
 	latestPath := pinnedPath
 	for nextVer := tm.Root.Signed.Version + 1; ; nextVer++ {
@@ -282,20 +307,25 @@ func verifyRootChain(metaDir, pinnedPath string, now time.Time) (*trustedmetadat
 			break
 		}
 		if err != nil {
-			return nil, "", fmt.Errorf("read root v%d: %w", nextVer, err)
+			return nil, nil, "", fmt.Errorf("read root v%d: %w", nextVer, err)
 		}
 		if _, err := tm.UpdateRoot(raw); err != nil {
-			return nil, "", fmt.Errorf("verify root v%d: %w", nextVer, err)
+			return nil, nil, "", fmt.Errorf("verify root v%d: %w", nextVer, err)
 		}
+		parsed, err := metadata.Root().FromBytes(raw)
+		if err != nil {
+			return nil, nil, "", fmt.Errorf("parse root v%d: %w", nextVer, err)
+		}
+		history = append(history, parsed)
 		latestPath = nextPath
 	}
 	if tm.Root.Signed.IsExpired(now) {
-		return nil, "", fmt.Errorf("root v%d expired at %s", tm.Root.Signed.Version, tm.Root.Signed.Expires.Format(time.RFC3339))
+		return nil, nil, "", fmt.Errorf("root v%d expired at %s", tm.Root.Signed.Version, tm.Root.Signed.Expires.Format(time.RFC3339))
 	}
 	if !tm.Root.Signed.ConsistentSnapshot {
-		return nil, "", errors.New("root must enable consistent_snapshot")
+		return nil, nil, "", errors.New("root must enable consistent_snapshot")
 	}
-	return tm, latestPath, nil
+	return tm, history, latestPath, nil
 }
 
 func verifyLatestTargets(metaDir string, root *metadata.Metadata[metadata.RootType], now time.Time) (*metadata.Metadata[metadata.TargetsType], string, error) {
@@ -483,6 +513,24 @@ type verifiedHoldCandidate struct {
 	holdSHA256 release.Digest
 	expiresAt  time.Time
 	raw        []byte
+}
+
+func rejectCommittedOnlineMetadata(metaDir string) error {
+	entries, err := os.ReadDir(metaDir)
+	if err != nil {
+		return fmt.Errorf("read metadata dir: %w", err)
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if name == "timestamp.json" ||
+			name == "snapshot.json" ||
+			strings.HasSuffix(name, ".snapshot.json") ||
+			name == holdsIndexMetaKey ||
+			strings.HasSuffix(name, "."+holdsIndexMetaKey) {
+			return fmt.Errorf("online metadata %q must not be committed on main", name)
+		}
+	}
+	return nil
 }
 
 func rejectCommittedHolds(repoDir string) error {
@@ -869,6 +917,14 @@ func (s *memReleaseStore) Delete(_ context.Context, name string) error {
 	return nil
 }
 
+func defaultStagingNamespaceMap() map[string]string {
+	return map[string]string{
+		releaseverifier.NamespaceRoleIssuer:  "allodium-dataplane-issuer",
+		releaseverifier.NamespaceRoleStorage: "allodium-dataplane-storage",
+		releaseverifier.NamespaceRoleCompute: "allodium-dataplane-compute",
+	}
+}
+
 func verifyReleaseStatusHeld(feedDir, pinnedPath, channelStr string, minSeq int64, expectedDigest string) error {
 	if pinnedPath == "" {
 		pinnedPath = filepath.Join(feedDir, "metadata", "1.root.json")
@@ -886,6 +942,9 @@ func verifyReleaseStatusHeld(feedDir, pinnedPath, channelStr string, minSeq int6
 		PinnedRoot:  pinnedRoot,
 		MinSequence: minSeq,
 		Channel:     ch,
+		Render: releaseverifier.RenderOptions{
+			NamespaceMap: defaultStagingNamespaceMap(),
+		},
 	}, releasetrust.NewFSRepository(os.DirFS(feedDir)), nil, store, nil, nil, nil)
 	if err != nil {
 		return fmt.Errorf("init release verifier: %w", err)
@@ -908,6 +967,321 @@ func verifyReleaseStatusHeld(feedDir, pinnedPath, channelStr string, minSeq int6
 	}
 	enc, _ := json.Marshal(rel.Status)
 	fmt.Printf("Verified Release status held: name=%s status=%s\n", rel.Metadata.Name, string(enc))
+	return nil
+}
+
+type HoldsIndex struct {
+	Schema int                               `json:"schema"`
+	Holds  map[release.Digest]release.Digest `json:"holds"`
+}
+
+func parseStrictHoldsIndex(raw []byte) (HoldsIndex, error) {
+	if err := checkNoDuplicateJSONKeys(raw); err != nil {
+		return HoldsIndex{}, fmt.Errorf("holds index JSON: %w", err)
+	}
+	var idx HoldsIndex
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&idx); err != nil {
+		return HoldsIndex{}, fmt.Errorf("decode holds index: %w", err)
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+		return HoldsIndex{}, errors.New("trailing data after holds index JSON")
+	}
+	if idx.Schema != release.CurrentSchemaVersion {
+		return HoldsIndex{}, fmt.Errorf("unsupported holds index schema %d (want %d)", idx.Schema, release.CurrentSchemaVersion)
+	}
+	if idx.Holds == nil {
+		return HoldsIndex{}, errors.New("holds index missing required holds map")
+	}
+	for manifestDigest, holdDigest := range idx.Holds {
+		if !manifestDigest.Valid() {
+			return HoldsIndex{}, fmt.Errorf("invalid manifest digest %q in holds index", manifestDigest)
+		}
+		if !holdDigest.Valid() {
+			return HoldsIndex{}, fmt.Errorf("invalid hold digest %q for %s in holds index", holdDigest, manifestDigest)
+		}
+	}
+	canonical, err := json.Marshal(idx)
+	if err != nil {
+		return HoldsIndex{}, fmt.Errorf("marshal canonical holds index: %w", err)
+	}
+	if !bytes.Equal(raw, canonical) {
+		return HoldsIndex{}, errors.New("holds index bytes are not canonical sorted-key JSON")
+	}
+	return idx, nil
+}
+
+func checkNoDuplicateJSONKeys(raw []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if err := checkJSONValueKeys(dec); err != nil {
+		return err
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return errors.New("trailing data after JSON value")
+	}
+	return nil
+}
+
+func checkJSONValueKeys(dec *json.Decoder) error {
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	switch tok {
+	case json.Delim('{'):
+		seen := make(map[string]struct{})
+		for dec.More() {
+			keyTok, err := dec.Token()
+			if err != nil {
+				return err
+			}
+			key, ok := keyTok.(string)
+			if !ok {
+				return errors.New("expected JSON object key string")
+			}
+			if _, dup := seen[key]; dup {
+				return fmt.Errorf("duplicate JSON key %q", key)
+			}
+			seen[key] = struct{}{}
+			if err := checkJSONValueKeys(dec); err != nil {
+				return err
+			}
+		}
+		_, err := dec.Token()
+		return err
+	case json.Delim('['):
+		for dec.More() {
+			if err := checkJSONValueKeys(dec); err != nil {
+				return err
+			}
+		}
+		_, err := dec.Token()
+		return err
+	default:
+		return nil
+	}
+}
+
+func verifyPublishedHoldsIndex(feedDir, pinnedPath string) error {
+	now := time.Now().UTC()
+	metaDir := filepath.Join(feedDir, "metadata")
+	tm, rootHistory, _, err := verifyRootChainHistory(metaDir, pinnedPath, now)
+	if err != nil {
+		return err
+	}
+
+	if _, err := os.Lstat(filepath.Join(metaDir, holdsIndexMetaKey)); !errors.Is(err, fs.ErrNotExist) {
+		if err == nil {
+			return fmt.Errorf("unversioned metadata/%s must not be published", holdsIndexMetaKey)
+		}
+		return fmt.Errorf("stat metadata/%s: %w", holdsIndexMetaKey, err)
+	}
+
+	tsRaw, err := os.ReadFile(filepath.Join(metaDir, "timestamp.json"))
+	if err != nil {
+		return fmt.Errorf("read timestamp.json: %w", err)
+	}
+	tsMeta, err := metadata.Timestamp().FromBytes(tsRaw)
+	if err != nil {
+		return fmt.Errorf("parse timestamp.json: %w", err)
+	}
+	if err := tm.Root.VerifyDelegate(metadata.TIMESTAMP, tsMeta); err != nil {
+		return fmt.Errorf("verify timestamp signature: %w", err)
+	}
+	snapInfo := tsMeta.Signed.Meta["snapshot.json"]
+	if snapInfo == nil || snapInfo.Version < 1 {
+		return errors.New("timestamp.json missing valid snapshot.json entry")
+	}
+	latestSnapVer := snapInfo.Version
+
+	entries, err := os.ReadDir(metaDir)
+	if err != nil {
+		return fmt.Errorf("read metadata dir: %w", err)
+	}
+
+	snapshotVersions := make(map[int64]string)
+	indexVersions := make(map[int64]string)
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if verStr, ok := strings.CutSuffix(name, ".snapshot.json"); ok {
+			v, err := strconv.ParseInt(verStr, 10, 64)
+			if err != nil || v < 1 {
+				return fmt.Errorf("invalid versioned snapshot filename %q", name)
+			}
+			snapshotVersions[v] = filepath.Join(metaDir, name)
+		}
+		if verStr, ok := strings.CutSuffix(name, "."+holdsIndexMetaKey); ok {
+			v, err := strconv.ParseInt(verStr, 10, 64)
+			if err != nil || v < 1 {
+				return fmt.Errorf("invalid versioned holds-index filename %q", name)
+			}
+			indexVersions[v] = filepath.Join(metaDir, name)
+		}
+	}
+
+	if _, ok := snapshotVersions[latestSnapVer]; !ok {
+		return fmt.Errorf("latest snapshot metadata/%d.snapshot.json is missing", latestSnapVer)
+	}
+
+	sortedSnapVers := make([]int64, 0, len(snapshotVersions))
+	for v := range snapshotVersions {
+		sortedSnapVers = append(sortedSnapVers, v)
+	}
+	slices.Sort(sortedSnapVers)
+
+	verifiedIndexVers := make(map[int64]bool)
+	var latestIndex HoldsIndex
+	for _, v := range sortedSnapVers {
+		snapRaw, err := os.ReadFile(snapshotVersions[v])
+		if err != nil {
+			return fmt.Errorf("read snapshot v%d: %w", v, err)
+		}
+		snapMeta, err := metadata.Snapshot().FromBytes(snapRaw)
+		if err != nil {
+			return fmt.Errorf("parse snapshot v%d: %w", v, err)
+		}
+		if snapMeta.Signed.Version != v {
+			return fmt.Errorf("snapshot v%d has signed.version=%d", v, snapMeta.Signed.Version)
+		}
+		// Verify the newest snapshot against the latest root. Older retained
+		// snapshots (N-1, N-2) are authenticated against the verified root
+		// chain newest-first so an online key rotation does not jam publishing
+		// while still rejecting unauthenticated retained snapshots.
+		if v == latestSnapVer {
+			if err := tm.Root.VerifyDelegate(metadata.SNAPSHOT, snapMeta); err != nil {
+				return fmt.Errorf("verify snapshot v%d signature: %w", v, err)
+			}
+		} else {
+			var verifiedByRoot bool
+			var lastErr error
+			for i := len(rootHistory) - 1; i >= 0; i-- {
+				if err := rootHistory[i].VerifyDelegate(metadata.SNAPSHOT, snapMeta); err == nil {
+					verifiedByRoot = true
+					break
+				} else {
+					lastErr = err
+				}
+			}
+			if !verifiedByRoot {
+				return fmt.Errorf("verify retained snapshot v%d signature against committed root chain: %w", v, lastErr)
+			}
+		}
+		idxMeta := snapMeta.Signed.Meta[holdsIndexMetaKey]
+		if idxMeta == nil {
+			if v == latestSnapVer {
+				return fmt.Errorf("latest snapshot v%d missing required %s meta entry", v, holdsIndexMetaKey)
+			}
+			continue
+		}
+		if idxMeta.Version != v {
+			return fmt.Errorf("snapshot v%d %s meta version=%d (want %d)", v, holdsIndexMetaKey, idxMeta.Version, v)
+		}
+		if idxMeta.Length <= 0 {
+			return fmt.Errorf("snapshot v%d %s meta length=%d (want > 0)", v, holdsIndexMetaKey, idxMeta.Length)
+		}
+		wantHash := idxMeta.Hashes["sha256"]
+		if len(wantHash) != sha256.Size {
+			return fmt.Errorf("snapshot v%d %s missing valid sha256 hash", v, holdsIndexMetaKey)
+		}
+		idxPath, ok := indexVersions[v]
+		if !ok {
+			return fmt.Errorf("snapshot v%d lists %s v%d, but metadata/%d.%s is missing", v, holdsIndexMetaKey, v, v, holdsIndexMetaKey)
+		}
+		idxRaw, err := os.ReadFile(idxPath)
+		if err != nil {
+			return fmt.Errorf("read metadata/%d.%s: %w", v, holdsIndexMetaKey, err)
+		}
+		if int64(len(idxRaw)) != idxMeta.Length {
+			return fmt.Errorf("metadata/%d.%s length=%d, snapshot meta wants %d", v, holdsIndexMetaKey, len(idxRaw), idxMeta.Length)
+		}
+		sum := sha256.Sum256(idxRaw)
+		if !bytes.Equal(sum[:], wantHash) {
+			return fmt.Errorf("metadata/%d.%s sha256 mismatch against snapshot v%d", v, holdsIndexMetaKey, v)
+		}
+		idx, err := parseStrictHoldsIndex(idxRaw)
+		if err != nil {
+			return fmt.Errorf("metadata/%d.%s: %w", v, holdsIndexMetaKey, err)
+		}
+		verifiedIndexVers[v] = true
+		if v == latestSnapVer {
+			latestIndex = idx
+		}
+	}
+
+	for v := range indexVersions {
+		if !verifiedIndexVers[v] {
+			return fmt.Errorf("orphan metadata/%d.%s has no matching snapshot listing %s", v, holdsIndexMetaKey, holdsIndexMetaKey)
+		}
+	}
+
+	publishedHolds := make(map[release.Digest]release.Digest)
+	holdsDir := filepath.Join(feedDir, "holds")
+	dirInfo, err := os.Lstat(holdsDir)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("stat holds/: %w", err)
+	}
+	if err == nil {
+		if dirInfo.Mode()&fs.ModeSymlink != 0 || !dirInfo.IsDir() {
+			return errors.New("published holds/ must be a regular directory")
+		}
+		holdEntries, err := os.ReadDir(holdsDir)
+		if err != nil {
+			return fmt.Errorf("read published holds/: %w", err)
+		}
+		policy := holdPolicy{
+			maxWindow:     maxHoldDuration,
+			maxFutureSkew: maxHoldClockSkew,
+		}
+		for _, entry := range holdEntries {
+			name := entry.Name()
+			if entry.Type()&fs.ModeSymlink != 0 || entry.IsDir() || !entry.Type().IsRegular() {
+				return fmt.Errorf("published holds/%s must be a regular file", name)
+			}
+			if !digestJSONNameRe.MatchString(name) {
+				return fmt.Errorf("published holds/%s has invalid filename (expected <64-hex>.json)", name)
+			}
+			raw, err := os.ReadFile(filepath.Join(holdsDir, name))
+			if err != nil {
+				return fmt.Errorf("read published holds/%s: %w", name, err)
+			}
+			cand, active, err := verifySignedHoldFile(name, raw, tm.Root, now, policy)
+			if err != nil {
+				return fmt.Errorf("published holds/%s invalid: %w", name, err)
+			}
+			if !active {
+				return fmt.Errorf("published holds/%s is expired and must not be published", name)
+			}
+			publishedHolds[cand.digest] = cand.holdSHA256
+		}
+	}
+
+	for manifestDigest, wantHoldSHA := range latestIndex.Holds {
+		gotHoldSHA, ok := publishedHolds[manifestDigest]
+		if !ok {
+			return fmt.Errorf("holds index lists %s (%s), but holds/%s.json is missing", manifestDigest, wantHoldSHA, manifestDigest.Hex())
+		}
+		if gotHoldSHA != wantHoldSHA {
+			return fmt.Errorf("holds index digest mismatch for %s: got %s, want %s", manifestDigest, gotHoldSHA, wantHoldSHA)
+		}
+	}
+	for manifestDigest, gotHoldSHA := range publishedHolds {
+		if _, ok := latestIndex.Holds[manifestDigest]; !ok {
+			return fmt.Errorf("published holds/%s.json (%s) is missing from holds index", manifestDigest.Hex(), gotHoldSHA)
+		}
+	}
+
+	retained := make([]int64, 0, len(verifiedIndexVers))
+	for v := range verifiedIndexVers {
+		retained = append(retained, v)
+	}
+	slices.Sort(retained)
+	fmt.Printf("Verified published holds index: snapshot=v%d index=metadata/%d.%s holds=%d retained_indexes=%v\n",
+		latestSnapVer, latestSnapVer, holdsIndexMetaKey, len(latestIndex.Holds), retained)
 	return nil
 }
 
@@ -962,7 +1336,9 @@ func verifyLatestCharts(repoDir string, manifest release.Manifest) (int, error) 
 		return 0, nil
 	}
 	src := releaseverifier.NewRepoChartSource(releasetrust.NewFSRepository(os.DirFS(repoDir)), "charts")
-	objs, err := releaseverifier.RenderManifest(context.Background(), manifest, src, releaseverifier.RenderOptions{})
+	objs, err := releaseverifier.RenderManifest(context.Background(), manifest, src, releaseverifier.RenderOptions{
+		NamespaceMap: defaultStagingNamespaceMap(),
+	})
 	if err != nil {
 		return 0, fmt.Errorf("render charts for %s (seq %d): %w", manifest.Version, manifest.Sequence, err)
 	}
