@@ -3,9 +3,10 @@
 Published feed URL: `https://allodium-co.github.io/releases/staging`
 
 This directory holds the reviewed, committed TUF metadata for the staging root.
-Online roles (`snapshot` and `timestamp`) are **not** committed here; they are
-re-signed daily by `.github/workflows/resign-staging.yml` and deployed directly
-to GitHub Pages from an Actions artifact without creating commits.
+Online roles (`snapshot`, `timestamp`, and versioned `metadata/<N>.holds-index.json`)
+are **not** committed here; they are re-signed daily by
+`.github/workflows/resign-staging.yml` and deployed directly to GitHub Pages
+from an Actions artifact without creating commits.
 
 ## Layout
 
@@ -18,6 +19,7 @@ to GitHub Pages from an Actions artifact without creating commits.
 | `hold-lifts/<sha256>.json` | Yes (on `main`, when lifting a hold early) | Merged on `main` (code-owner review; admin bypass weakens only hold brake, not 2-of-3 release lock) | — |
 | `targets/releases/<channel>/<version>.json` (+ `<sha256>.<version>.json`) | Yes | Listed in `targets` | — |
 | `charts/<name>-<version>.tgz` | Yes | Digest-pinned in release manifest | — |
+| `metadata/<N>.holds-index.json` | No (Actions artifact) | Covered by `snapshot` (`holds-index.json` meta entry; no unversioned copy; retained for `N`, `N-1`, `N-2`) | Bound to `snapshot` |
 | `metadata/<N>.snapshot.json` | No (Actions artifact) | 1-of-1 online key (`STAGING_ONLINE_SIGNING_KEY` in `staging-signing` env) | 30 days, re-signed daily |
 | `metadata/timestamp.json` | No (Actions artifact) | 1-of-1 online key (`STAGING_ONLINE_SIGNING_KEY` in `staging-signing` env) | 7 days, re-signed daily |
 
@@ -43,7 +45,8 @@ release-verifier render \
   --feed-url https://allodium-co.github.io/releases/staging \
   --pinned-root staging/metadata/1.root.json \
   --channel stable \
-  --min-sequence 1
+  --min-sequence 1 \
+  --namespace-map issuer=allodium-dataplane-issuer,storage=allodium-dataplane-storage,compute=allodium-dataplane-compute
 ```
 
 Re-derive the deterministic staging probe chart archive and verify its SHA-256:

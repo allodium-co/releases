@@ -86,7 +86,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: allodium-co/dataplane
-          ref: 3da411fd671eff29c0b7d60204f638b032c86efd
+          ref: f9fe6b528fb36795d5f88a3bff5fc600dcb9dede
           path: _dataplane
           persist-credentials: false
 
