@@ -58,6 +58,8 @@ done
 if [[ -z "$OUT_DIR" || -z "$DATAPLANE_DIR" || -z "$ONLINE_KEY" ]]; then
   usage
 fi
+DATAPLANE_DIR="$(cd "$DATAPLANE_DIR" && pwd)"
+ONLINE_KEY="$(cd "$(dirname "$ONLINE_KEY")" && pwd)/$(basename "$ONLINE_KEY")"
 
 WORK_TMP="$(mktemp -d)"
 VERIFY_TMP=""
@@ -78,6 +80,7 @@ echo "==> Building allodium-release and release-verifier from ${DATAPLANE_DIR}"
 
 rm -rf "$OUT_DIR"
 mkdir -p "${OUT_DIR}/staging"
+OUT_DIR="$(cd "$OUT_DIR" && pwd)"
 cp -R "${STAGING_DIR}/." "${OUT_DIR}/staging/"
 rm -f "${OUT_DIR}/staging/metadata/timestamp.json" \
       "${OUT_DIR}/staging/metadata/snapshot.json" \
