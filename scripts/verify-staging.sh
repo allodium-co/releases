@@ -64,7 +64,12 @@ PY
 echo "==> Verifying committed staging TUF metadata with dataplane releasetrust package"
 VERIFY_TMP=""
 TMP_DIR=""
+HTTP_PID=""
 cleanup_verify() {
+  if [[ -n "${HTTP_PID:-}" ]]; then
+    kill "$HTTP_PID" 2>/dev/null || true
+    wait "$HTTP_PID" 2>/dev/null || true
+  fi
   rm -rf "${VERIFY_TMP:-}" "${TMP_DIR:-}"
 }
 trap cleanup_verify EXIT
@@ -82,7 +87,7 @@ rm -rf "$VERIFY_TMP"
 VERIFY_TMP=""
 
 if [[ "$RUN_EPHEMERAL_E2E" == "1" ]]; then
-  echo "==> Running ephemeral end-to-end re-sign, releasetrust.Verify, and expiry-alarm test"
+  echo "==> Running ephemeral end-to-end re-sign, 404 fail-closed, expired-feed recovery, and alarm tests"
   TMP_DIR="$(mktemp -d)"
 
   CLI_BIN="${TMP_DIR}/allodium-release"
@@ -127,41 +132,69 @@ import (
 	"crypto/x509"
 	"encoding/pem"
 	"os"
+	"time"
 
 	"github.com/sigstore/sigstore/pkg/signature"
 	"github.com/theupdateframework/go-tuf/v2/metadata"
 )
 
+func loadSigner(path string) signature.Signer {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		panic(err)
+	}
+	blk, _ := pem.Decode(raw)
+	k, err := x509.ParsePKCS8PrivateKey(blk.Bytes)
+	if err != nil {
+		panic(err)
+	}
+	s, err := signature.LoadECDSASigner(k.(*ecdsa.PrivateKey), crypto.SHA256)
+	if err != nil {
+		panic(err)
+	}
+	return s
+}
+
 func main() {
-	t, err := metadata.Targets().FromFile(os.Args[1])
-	if err != nil {
-		panic(err)
-	}
-	t.ClearSignatures()
-	for _, p := range os.Args[2:] {
-		raw, err := os.ReadFile(p)
+	mode := os.Args[1]
+	switch mode {
+	case "targets":
+		t, err := metadata.Targets().FromFile(os.Args[2])
 		if err != nil {
 			panic(err)
 		}
-		blk, _ := pem.Decode(raw)
-		k, err := x509.ParsePKCS8PrivateKey(blk.Bytes)
+		t.ClearSignatures()
+		for _, p := range os.Args[3:] {
+			if _, err := t.Sign(loadSigner(p)); err != nil {
+				panic(err)
+			}
+		}
+		out, err := t.ToBytes(true)
 		if err != nil {
 			panic(err)
 		}
-		s, err := signature.LoadECDSASigner(k.(*ecdsa.PrivateKey), crypto.SHA256)
+		if err := os.WriteFile(os.Args[2], out, 0o600); err != nil {
+			panic(err)
+		}
+	case "expire-timestamp":
+		ts, err := metadata.Timestamp().FromFile(os.Args[2])
 		if err != nil {
 			panic(err)
 		}
-		if _, err := t.Sign(s); err != nil {
+		ts.Signed.Expires = time.Now().UTC().Add(-24 * time.Hour).Truncate(time.Second)
+		ts.ClearSignatures()
+		if _, err := ts.Sign(loadSigner(os.Args[3])); err != nil {
 			panic(err)
 		}
-	}
-	out, err := t.ToBytes(true)
-	if err != nil {
-		panic(err)
-	}
-	if err := os.WriteFile(os.Args[1], out, 0o600); err != nil {
-		panic(err)
+		out, err := ts.ToBytes(true)
+		if err != nil {
+			panic(err)
+		}
+		if err := os.WriteFile(os.Args[2], out, 0o600); err != nil {
+			panic(err)
+		}
+	default:
+		panic("unknown mode: " + mode)
 	}
 }
 GOEOF
@@ -169,32 +202,104 @@ GOEOF
   (
     cd "$DATAPLANE_DIR"
     go run "${TMP_DIR}/sign_targets.go" \
+      targets \
       "${EPH_REPO}/metadata/1.targets.json" \
       "${KEYS_DIR}/t1.pem" \
       "${KEYS_DIR}/t2.pem"
   )
   cp "${EPH_REPO}/metadata/1.targets.json" "${EPH_REPO}/metadata/targets.json"
 
-  # 1. Normal re-sign succeeds and passes release-verifier + freshness check.
-  "${SCRIPT_DIR}/resign-staging.sh" \
+  # 1. Verify HTTP 404 fails closed when --require-existing-live is set (default).
+  mkdir -p "${TMP_DIR}/empty-site"
+  PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
+  python3 -m http.server "$PORT" --bind 127.0.0.1 --directory "${TMP_DIR}/empty-site" >/dev/null 2>&1 &
+  HTTP_PID=$!
+  sleep 1
+
+  if "${SCRIPT_DIR}/resign-staging.sh" \
     --staging-dir "$EPH_REPO" \
-    --out-dir "${TMP_DIR}/out-fresh" \
+    --out-dir "${TMP_DIR}/out-404" \
     --dataplane-dir "$DATAPLANE_DIR" \
     --online-key "${KEYS_DIR}/online.pem" \
-    --live-feed-url "" \
+    --live-feed-url "http://127.0.0.1:${PORT}/staging" \
+    --require-existing-live >/dev/null 2>&1; then
+    echo "ERROR: resign-staging.sh must fail closed on HTTP 404 when --require-existing-live is set" >&2
+    exit 1
+  fi
+  echo "OK: HTTP 404 failed closed under --require-existing-live"
+
+  # 2. Initial bootstrap publish succeeds with explicit --allow-initial-404.
+  "${SCRIPT_DIR}/resign-staging.sh" \
+    --staging-dir "$EPH_REPO" \
+    --out-dir "${TMP_DIR}/out-v1" \
+    --dataplane-dir "$DATAPLANE_DIR" \
+    --online-key "${KEYS_DIR}/online.pem" \
+    --live-feed-url "http://127.0.0.1:${PORT}/staging" \
+    --allow-initial-404 \
     --snapshot-expires-days 30 \
     --timestamp-expires-days 7
 
-  # 2. Short-expiry metadata (2 days < 3-day / 72h alarm threshold) MUST trip the freshness alarm.
-  cp -R "${TMP_DIR}/out-fresh/staging" "${TMP_DIR}/short-expiry"
+  kill "$HTTP_PID" 2>/dev/null || true
+  wait "$HTTP_PID" 2>/dev/null || true
+  HTTP_PID=""
+
+  # 3. Expired-feed recovery: backdate live timestamp to 24h in the past, serve over HTTP,
+  #    and verify resign-staging.sh recovers to v2 (retaining 1.snapshot.json) without failing.
+  cp -R "${TMP_DIR}/out-v1" "${TMP_DIR}/out-expired-live"
+  (
+    cd "$DATAPLANE_DIR"
+    go run "${TMP_DIR}/sign_targets.go" \
+      expire-timestamp \
+      "${TMP_DIR}/out-expired-live/staging/metadata/timestamp.json" \
+      "${KEYS_DIR}/online.pem"
+  )
+
+  PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
+  python3 -m http.server "$PORT" --bind 127.0.0.1 --directory "${TMP_DIR}/out-expired-live" >/dev/null 2>&1 &
+  HTTP_PID=$!
+  sleep 1
+
+  "${SCRIPT_DIR}/resign-staging.sh" \
+    --staging-dir "$EPH_REPO" \
+    --out-dir "${TMP_DIR}/out-recovered" \
+    --dataplane-dir "$DATAPLANE_DIR" \
+    --online-key "${KEYS_DIR}/online.pem" \
+    --live-feed-url "http://127.0.0.1:${PORT}/staging" \
+    --require-existing-live \
+    --out-version-file "${TMP_DIR}/recovered-ver.txt"
+
+  RECOVERED_VER="$(cat "${TMP_DIR}/recovered-ver.txt")"
+  if [[ "$RECOVERED_VER" != "2" ]]; then
+    echo "ERROR: expected recovered timestamp version 2, got ${RECOVERED_VER}" >&2
+    exit 1
+  fi
+  if [[ ! -f "${TMP_DIR}/out-recovered/staging/metadata/1.snapshot.json" || ! -f "${TMP_DIR}/out-recovered/staging/metadata/2.snapshot.json" ]]; then
+    echo "ERROR: expected both 1.snapshot.json and 2.snapshot.json to be retained" >&2
+    exit 1
+  fi
+  echo "OK: expired live feed recovered cleanly to v2 with previous snapshot retained"
+
+  kill "$HTTP_PID" 2>/dev/null || true
+  wait "$HTTP_PID" 2>/dev/null || true
+  HTTP_PID=""
+
+  # 4. Short-expiry online metadata (2 days < 72h alarm threshold) MUST trip the freshness alarm.
+  cp -R "${TMP_DIR}/out-recovered/staging" "${TMP_DIR}/short-expiry"
   "$CLI_BIN" sign timestamp \
     --repo "${TMP_DIR}/short-expiry" \
     --key "file:${KEYS_DIR}/online.pem" \
     --expires-days 2 >/dev/null
 
-  if "${SCRIPT_DIR}/check-feed-freshness.sh" --feed-dir "${TMP_DIR}/short-expiry" --min-hours 72 >/dev/null 2>&1; then
+  if "${SCRIPT_DIR}/check-feed-freshness.sh" --feed-dir "${TMP_DIR}/short-expiry" --min-hours 72 --offline-min-days 14 >/dev/null 2>&1; then
     echo "ERROR: short-expiry timestamp (2d) failed to trip 72h freshness alarm" >&2
     exit 1
   fi
-  echo "OK: 2-day timestamp tripped 72h freshness alarm as expected"
+  echo "OK: 2-day timestamp tripped 72h online freshness alarm as expected"
+
+  # 5. Offline role expiry within --offline-min-days MUST trip the offline alarm.
+  if "${SCRIPT_DIR}/check-feed-freshness.sh" --feed-dir "${TMP_DIR}/out-recovered/staging" --min-hours 72 --offline-min-days 35 >/dev/null 2>&1; then
+    echo "ERROR: 30-day revocations.json failed to trip 35-day offline freshness alarm" >&2
+    exit 1
+  fi
+  echo "OK: offline role threshold tripped offline freshness alarm as expected"
 fi

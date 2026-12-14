@@ -16,7 +16,9 @@ LIVE_FEED_URL="https://allodium-co.github.io/releases/staging"
 SNAPSHOT_EXPIRES_DAYS=30
 TIMESTAMP_EXPIRES_DAYS=7
 MIN_FRESHNESS_HOURS=72
-ALLOW_INITIAL_404=1
+OFFLINE_MIN_DAYS=14
+ALLOW_INITIAL_404=0
+OUT_VERSION_FILE=""
 
 usage() {
   cat <<'EOF' >&2
@@ -25,8 +27,11 @@ usage: resign-staging.sh --out-dir <dir> --dataplane-dir <dir> --online-key <pem
   --live-feed-url <url>           live Pages feed URL to preserve monotonic versions (empty disables fetch)
   --snapshot-expires-days <n>     snapshot expiry in days (default: 30)
   --timestamp-expires-days <n>    timestamp expiry in days (default: 7)
-  --min-freshness-hours <n>       freshness assertion threshold in hours (default: 72)
-  --require-existing-live         fail if live feed returns 404
+  --min-freshness-hours <n>       online freshness assertion threshold in hours (default: 72)
+  --offline-min-days <n>          offline freshness assertion threshold in days (default: 14)
+  --require-existing-live         fail if live feed returns 404 (default)
+  --allow-initial-404             allow HTTP 404 from live feed (one-time bootstrap publish only)
+  --out-version-file <path>       optional file to write newly signed timestamp version number
 EOF
   exit 2
 }
@@ -41,7 +46,10 @@ while [[ $# -gt 0 ]]; do
     --snapshot-expires-days) SNAPSHOT_EXPIRES_DAYS="$2"; shift 2 ;;
     --timestamp-expires-days) TIMESTAMP_EXPIRES_DAYS="$2"; shift 2 ;;
     --min-freshness-hours) MIN_FRESHNESS_HOURS="$2"; shift 2 ;;
+    --offline-min-days) OFFLINE_MIN_DAYS="$2"; shift 2 ;;
     --require-existing-live) ALLOW_INITIAL_404=0; shift 1 ;;
+    --allow-initial-404) ALLOW_INITIAL_404=1; shift 1 ;;
+    --out-version-file) OUT_VERSION_FILE="$2"; shift 2 ;;
     -h|--help) usage ;;
     *) echo "unknown argument: $1" >&2; usage ;;
   esac
@@ -94,26 +102,52 @@ EOF
 
 PREV_FEED_DIR=""
 OLD_SNAP_VER=""
+CACHE_BUST="$(date -u +%s)-$$"
 
 if [[ -n "$LIVE_FEED_URL" ]]; then
-  echo "==> Checking live feed ${LIVE_FEED_URL}/metadata/timestamp.json for monotonic version seeding"
-  HTTP_CODE="$(curl -sS -o "${WORK_TMP}/live-timestamp.json" -w '%{http_code}' --max-time 20 "${LIVE_FEED_URL}/metadata/timestamp.json")"
+  echo "==> Checking live feed ${LIVE_FEED_URL}/metadata/timestamp.json for monotonic version seeding (cache-busted)"
+  HTTP_CODE="$(curl -sSL \
+    -H 'Cache-Control: no-cache' \
+    -H 'Pragma: no-cache' \
+    -o "${WORK_TMP}/live-timestamp.json" \
+    -w '%{http_code}' \
+    --max-time 20 \
+    "${LIVE_FEED_URL}/metadata/timestamp.json?_cb=${CACHE_BUST}")"
   if [[ "$HTTP_CODE" == "200" ]]; then
     LIVE_TS_VER="$(jq -r '.signed.version // empty' "${WORK_TMP}/live-timestamp.json")"
     OLD_SNAP_VER="$(jq -r '.signed.meta["snapshot.json"].version // empty' "${WORK_TMP}/live-timestamp.json")"
-    if [[ -z "$LIVE_TS_VER" || -z "$OLD_SNAP_VER" ]]; then
+    if [[ -z "$LIVE_TS_VER" || -z "$OLD_SNAP_VER" || ! "$OLD_SNAP_VER" =~ ^[0-9]+$ ]]; then
       echo "ERROR: live timestamp.json is malformed" >&2
       exit 1
     fi
     echo "    Found live timestamp v${LIVE_TS_VER}, snapshot v${OLD_SNAP_VER}"
-    curl -fsSL --max-time 20 -o "${WORK_TMP}/live-snapshot.json" "${LIVE_FEED_URL}/metadata/${OLD_SNAP_VER}.snapshot.json"
+    curl -fsSL --max-time 20 \
+      -H 'Cache-Control: no-cache' \
+      -H 'Pragma: no-cache' \
+      -o "${WORK_TMP}/live-snapshot.json" \
+      "${LIVE_FEED_URL}/metadata/${OLD_SNAP_VER}.snapshot.json?_cb=${CACHE_BUST}"
 
     cp "${WORK_TMP}/live-timestamp.json" "${OUT_DIR}/staging/metadata/timestamp.json"
     cp "${WORK_TMP}/live-snapshot.json" "${OUT_DIR}/staging/metadata/${OLD_SNAP_VER}.snapshot.json"
 
+    # Also retain one earlier snapshot (N-2) when available so clients reading a
+    # briefly CDN-cached timestamp.json do not hit a transient 404 on snapshot.
+    if (( OLD_SNAP_VER > 1 )); then
+      PREV_PREV_VER=$((OLD_SNAP_VER - 1))
+      PREV_PREV_CODE="$(curl -sSL --max-time 20 \
+        -H 'Cache-Control: no-cache' \
+        -H 'Pragma: no-cache' \
+        -o "${WORK_TMP}/prev-prev-snapshot.json" \
+        -w '%{http_code}' \
+        "${LIVE_FEED_URL}/metadata/${PREV_PREV_VER}.snapshot.json?_cb=${CACHE_BUST}" || true)"
+      if [[ "$PREV_PREV_CODE" == "200" ]]; then
+        cp "${WORK_TMP}/prev-prev-snapshot.json" "${OUT_DIR}/staging/metadata/${PREV_PREV_VER}.snapshot.json"
+      fi
+    fi
+
     # Snapshot the currently live feed into PREV_FEED_DIR if its snapshot references
     # a targets version present in our committed staging tree, so we can prove
-    # stateful upgrade compatibility with releasetrust.Verify.
+    # stateful upgrade (or expired-feed recovery) compatibility with releasetrust.Verify.
     LIVE_TARGETS_VER="$(jq -r '.signed.meta["targets.json"].version // empty' "${WORK_TMP}/live-snapshot.json")"
     if [[ -n "$LIVE_TARGETS_VER" && -f "${OUT_DIR}/staging/metadata/${LIVE_TARGETS_VER}.targets.json" ]]; then
       PREV_FEED_DIR="${WORK_TMP}/prev-feed"
@@ -121,7 +155,11 @@ if [[ -n "$LIVE_FEED_URL" ]]; then
       cp -R "${OUT_DIR}/staging/." "${PREV_FEED_DIR}/"
     fi
   elif [[ "$HTTP_CODE" == "404" && "$ALLOW_INITIAL_404" == "1" ]]; then
-    echo "    Live feed returned HTTP 404 (initial publish); starting snapshot/timestamp at v1"
+    echo "    Live feed returned HTTP 404 with --allow-initial-404; starting snapshot/timestamp at v1"
+  elif [[ "$HTTP_CODE" == "404" ]]; then
+    echo "ERROR: live feed returned HTTP 404 and --require-existing-live is set (refusing to reset TUF version to v1)." >&2
+    echo "       For the one-time initial bootstrap only, run with --allow-initial-404 (or workflow_dispatch initial_publish=true)." >&2
+    exit 1
   else
     echo "ERROR: failed to fetch live timestamp.json (HTTP ${HTTP_CODE}); refusing to reset version counter" >&2
     exit 1
@@ -139,10 +177,12 @@ echo "==> Signing snapshot (${SNAPSHOT_EXPIRES_DAYS}d) and timestamp (${TIMESTAM
   --key "file:${ONLINE_KEY}" \
   --expires-days "$TIMESTAMP_EXPIRES_DAYS"
 
+NEW_TS_VER="$(jq -r '.signed.version' "${OUT_DIR}/staging/metadata/timestamp.json")"
 NEW_SNAP_VER="$(jq -r '.signed.meta["snapshot.json"].version' "${OUT_DIR}/staging/metadata/timestamp.json")"
-if [[ -n "$OLD_SNAP_VER" && "$OLD_SNAP_VER" != "$NEW_SNAP_VER" ]]; then
-  rm -f "${OUT_DIR}/staging/metadata/${OLD_SNAP_VER}.snapshot.json"
+if [[ -n "$OUT_VERSION_FILE" ]]; then
+  printf '%s\n' "$NEW_TS_VER" > "$OUT_VERSION_FILE"
 fi
+echo "    Retained snapshot files: $(find "${OUT_DIR}/staging/metadata" -maxdepth 1 -name '*.snapshot.json' -exec basename {} \; | sort | tr '\n' ' ')"
 
 echo "==> Verifying assembled staging feed with allodium-release verify"
 "$CLI_BIN" verify \
@@ -171,11 +211,13 @@ if [[ -n "$PREV_FEED_DIR" ]]; then
       -pinned-root "${OUT_DIR}/staging/metadata/1.root.json"
   )
   rm -rf "$VERIFY_TMP"
+  VERIFY_TMP=""
 fi
 
-echo "==> Verifying assembled feed freshness (>= ${MIN_FRESHNESS_HOURS}h remaining)"
+echo "==> Verifying assembled feed freshness (online >= ${MIN_FRESHNESS_HOURS}h, offline >= ${OFFLINE_MIN_DAYS}d)"
 "${SCRIPT_DIR}/check-feed-freshness.sh" \
   --feed-dir "${OUT_DIR}/staging" \
-  --min-hours "$MIN_FRESHNESS_HOURS"
+  --min-hours "$MIN_FRESHNESS_HOURS" \
+  --offline-min-days "$OFFLINE_MIN_DAYS"
 
-echo "==> Staging feed artifact ready at ${OUT_DIR}"
+echo "==> Staging feed artifact ready at ${OUT_DIR} (timestamp v${NEW_TS_VER}, snapshot v${NEW_SNAP_VER})"

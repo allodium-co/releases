@@ -7,8 +7,8 @@ can audit the full trust chain.
 
 ## Repository layout
 
-- [`staging/`](staging/) — U1 staging TUF repository, signed under a staging
-  root (software keys, not production YubiKeys).
+- [`staging/`](staging/) — staging TUF repository, signed under a staging root
+  (software keys, not production YubiKeys).
   - Live feed URL: `https://allodium-co.github.io/releases/staging`
 - [`production/`](production/) — Reserved and empty until the production key
   ceremony (2-of-3 offline hardware tokens for root/targets; online keys in a
@@ -21,13 +21,17 @@ release manifests under `targets/`) is committed and reviewed on `main`.
 
 Online metadata (`snapshot` and `timestamp`) is **never committed** to git.
 `.github/workflows/resign-staging.yml` runs on a daily schedule (and on merges
-to `main` touching `staging/` or via `workflow_dispatch`), fetches the latest
-live `timestamp.json` / `<N>.snapshot.json` to preserve strict TUF version
-monotonicity, re-signs `snapshot` and `timestamp` with the
-`STAGING_ONLINE_SIGNING_KEY` secret, verifies the complete assembled feed with
-`allodium-release verify` and `release-verifier verify` (`releasetrust.Verify`)
-including a stateful upgrade check from the previous live feed, and deploys the
-assembled static artifact directly to GitHub Pages.
+to `main` touching `staging/` or via `workflow_dispatch`), fetches the live
+`timestamp.json` and recent `<N>.snapshot.json` files (cache-busted) to
+preserve strict TUF version monotonicity, fails closed on HTTP 404 unless an
+explicit `initial_publish=true` bootstrap dispatch is requested, re-signs
+`snapshot` and `timestamp` with the `STAGING_ONLINE_SIGNING_KEY` secret in the
+`main`-only `staging-signing` environment, verifies the complete assembled feed
+with `allodium-release verify` and `release-verifier verify`
+(`releasetrust.Verify`) including a stateful upgrade check (with outage
+recovery if the live feed already expired), retains the previous 1–2 snapshot
+files across CDN cache transitions, and deploys the static artifact directly to
+GitHub Pages.
 
 ## Expiry windows
 
@@ -47,43 +51,44 @@ if the re-signing workflow stops running (for example due to a misconfiguration,
 expired secret, or GitHub's idle-repo disablement), an alarm inside the same
 workflow would go silent too.
 
-- **Staging alarm:** the nightly e2e verifier journey (ALL-816, running outside
-  this repository in `allodium-co/e2e`) fetches
-  `https://allodium-co.github.io/releases/staging/metadata/timestamp.json` and
-  asserts at least **72 hours (3 days)** remain before expiry. With a 7-day
-  timestamp re-signed daily, 4 consecutive missed runs trip the alarm while
-  leaving 3 full days to recover before verifiers report the feed stale.
-- **Standalone check:** [`scripts/check-feed-freshness.sh`](scripts/check-feed-freshness.sh)
-  checks `timestamp.json`, `<N>.snapshot.json`, and `revocations.json` against
-  the same 72-hour threshold and exits non-zero if any role is inside the alarm
-  window or expired.
+- **Staging alarm:** the external nightly e2e verifier journey (running outside
+  this repository) checks the published staging feed with
+  [`scripts/check-feed-freshness.sh`](scripts/check-feed-freshness.sh),
+  asserting at least **72 hours (3 days)** remaining on online roles
+  (`timestamp.json`, `<N>.snapshot.json`) and **14 days** remaining on offline
+  roles (`<N>.targets.json`, `revocations.json`, `<N>.root.json`). With a
+  7-day timestamp re-signed daily, 4 consecutive missed runs trip the alarm
+  while leaving 3 full days to recover before verifiers report the feed stale.
 
 ## Idle public repository behavior (60-day rule)
 
 GitHub automatically disables scheduled (`schedule:`) workflows in a public
-repository when there has been no repository activity for **60 days**.
+repository when there has been no repository activity for **60 days**, placing
+the workflow in the `disabled_inactivity` state.
 
 - **Source:** GitHub Docs, *Disable and enable workflows*:
   <https://docs.github.com/en/actions/how-tos/manage-workflow-runs/disable-and-enable-workflows>
   ("In a public repository, scheduled workflows are automatically disabled when
   no repository activity has occurred in 60 days.")
-- **Detection:** The external nightly alarm (ALL-816) continues to run even if
-  this repository's scheduled workflow is disabled, and alerts 3 days before
-  `timestamp.json` expires.
+- **Important:** While a workflow is in `disabled_inactivity`, `workflow_dispatch`
+  also fails until the workflow is re-enabled.
+- **Detection:** The external nightly freshness alarm runs outside this
+  repository and alerts 3 days before `timestamp.json` expires if scheduled
+  re-signing stops.
 - **Mitigation without per-re-sign commits:**
-  1. `resign-staging.yml` supports `workflow_dispatch`, which is not blocked by
-     cron inactivity disablement, and a disabled workflow can be re-enabled via
-     the GitHub REST API without any git commit:
+  1. Re-enabling a workflow via the GitHub REST API is **idempotent** and makes
+     **zero git commits**:
      ```bash
      gh workflow enable resign-staging.yml -R allodium-co/releases
-     gh workflow run resign-staging.yml -R allodium-co/releases
      ```
-  2. An external runner (such as the nightly e2e host or a control-plane cron)
-     can dispatch `resign-staging.yml` or call the workflow-enable endpoint
-     periodically without adding bot commits to `main`.
-  3. Before U2 applies releases in production, the online signer moves off
-     GitHub Actions to a Swedish key service and control-plane scheduler,
-     removing GitHub's 60-day schedule constraint from the production path.
+     The external nightly runner can either check the workflow's `state` for
+     `disabled_inactivity` via the GitHub API or run `gh workflow enable` each
+     night (and if recovery is needed after disablement, enable first and then
+     run `gh workflow run resign-staging.yml -R allodium-co/releases`).
+  2. Before production updates apply releases automatically, the production
+     online signer moves off GitHub Actions to a Swedish key service and
+     control-plane scheduler, removing GitHub's 60-day schedule constraint from
+     the production path.
 
 ## Egress CIDRs for NetworkPolicy
 
@@ -93,12 +98,13 @@ Data-plane `NetworkPolicy` rules match CIDRs only (`updater_feed_cidrs` in
 
 - The reviewed staging CIDR list is tracked in
   [`staging/egress-cidrs.json`](staging/egress-cidrs.json).
-- **Keeping CIDRs current:** `.github/workflows/resign-staging.yml` compares
-  `https://api.github.com/meta` (`.pages`) against `staging/egress-cidrs.json`
-  on every daily run and emits a workflow warning if GitHub's published Pages
-  CIDRs change. Operators review the diff and update `staging/egress-cidrs.json`
-  plus cluster `updater_feed_cidrs` Terraform inputs via pull request — egress
-  policies are never mutated without review.
+- **Keeping CIDRs current:** a dedicated `check-egress-cidrs` job in
+  `.github/workflows/resign-staging.yml` compares the sorted `pages` CIDR array
+  from `https://api.github.com/meta` against `staging/egress-cidrs.json` on
+  every daily run and fails visibly on drift without blocking the Pages deploy.
+  Operators review the diff and update `staging/egress-cidrs.json` plus cluster
+  `updater_feed_cidrs` Terraform inputs via pull request — egress policies are
+  never mutated without review.
 
 ## Branch protection and signing reviews
 

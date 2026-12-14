@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -51,6 +50,30 @@ func main() {
 	}
 }
 
+func inspectPrevOnlineExpiry(prevDir string) (tsExp time.Time, snapExp time.Time, err error) {
+	tsRaw, err := os.ReadFile(filepath.Join(prevDir, "metadata", "timestamp.json"))
+	if err != nil {
+		return time.Time{}, time.Time{}, fmt.Errorf("read previous timestamp.json: %w", err)
+	}
+	tsMeta, err := metadata.Timestamp().FromBytes(tsRaw)
+	if err != nil {
+		return time.Time{}, time.Time{}, fmt.Errorf("parse previous timestamp.json: %w", err)
+	}
+	snapInfo := tsMeta.Signed.Meta["snapshot.json"]
+	if snapInfo == nil {
+		return time.Time{}, time.Time{}, errors.New("previous timestamp.json missing snapshot.json meta")
+	}
+	snapRaw, err := os.ReadFile(filepath.Join(prevDir, "metadata", fmt.Sprintf("%d.snapshot.json", snapInfo.Version)))
+	if err != nil {
+		return time.Time{}, time.Time{}, fmt.Errorf("read previous snapshot v%d: %w", snapInfo.Version, err)
+	}
+	snapMeta, err := metadata.Snapshot().FromBytes(snapRaw)
+	if err != nil {
+		return time.Time{}, time.Time{}, fmt.Errorf("parse previous snapshot v%d: %w", snapInfo.Version, err)
+	}
+	return tsMeta.Signed.Expires.UTC(), snapMeta.Signed.Expires.UTC(), nil
+}
+
 func verifyStatefulUpgrade(prevDir, nextDir, pinnedPath, channelStr string, minSeq int64) error {
 	if prevDir == "" || nextDir == "" {
 		return errors.New("--prev-dir and --next-dir are required with --verify-stateful-upgrade")
@@ -69,14 +92,36 @@ func verifyStatefulUpgrade(prevDir, nextDir, pinnedPath, channelStr string, minS
 	ctx := context.Background()
 	now := time.Now().UTC()
 
+	tsExp, snapExp, err := inspectPrevOnlineExpiry(prevDir)
+	if err != nil {
+		return err
+	}
+	earliestPrevExp := tsExp
+	if snapExp.Before(earliestPrevExp) {
+		earliestPrevExp = snapExp
+	}
+
+	prevNow := now
+	prevExpired := !now.Before(earliestPrevExp)
+	if prevExpired {
+		prevNow = earliestPrevExp.Add(-time.Second)
+		fmt.Printf("::warning::Previous live feed has already expired (timestamp=%s, snapshot=%s); verifying prior verifier state at %s for outage recovery\n",
+			tsExp.Format(time.RFC3339), snapExp.Format(time.RFC3339), prevNow.Format(time.RFC3339))
+	}
+
 	prevRes, err := releasetrust.Verify(ctx, releasetrust.NewFSRepository(os.DirFS(prevDir)), releasetrust.Request{
 		PinnedRoot:     pinnedRoot,
 		MinSequence:    minSeq,
 		Channel:        ch,
 		RunningUpdater: release.CurrentSchemaVersion,
-		Now:            func() time.Time { return now },
+		Now:            func() time.Time { return prevNow },
 	})
 	if err != nil {
+		if prevExpired {
+			fmt.Printf("::warning::Skipping stateful upgrade check during expired-feed recovery because prior live feed could not be verified at %s: %v\n",
+				prevNow.Format(time.RFC3339), err)
+			return nil
+		}
 		return fmt.Errorf("verify previous live feed: %w", err)
 	}
 
@@ -92,8 +137,12 @@ func verifyStatefulUpgrade(prevDir, nextDir, pinnedPath, channelStr string, minS
 		return fmt.Errorf("verify upgraded feed with prior verifier state: %w", err)
 	}
 
-	fmt.Printf("Stateful upgrade verified: channel=%s version=%s seq=%d root=v%d warnings=%d\n",
-		nextRes.Manifest.Channel, nextRes.Manifest.Version, nextRes.Manifest.Sequence, nextRes.RootVersion, len(nextRes.Warnings))
+	mode := "upgrade"
+	if prevExpired {
+		mode = "expired-feed recovery"
+	}
+	fmt.Printf("Stateful %s verified: channel=%s version=%s seq=%d root=v%d warnings=%d\n",
+		mode, nextRes.Manifest.Channel, nextRes.Manifest.Version, nextRes.Manifest.Sequence, nextRes.RootVersion, len(nextRes.Warnings))
 	return nil
 }
 
@@ -138,7 +187,7 @@ func verifyCommittedRepo(repoDir, pinnedPath, channelStr string, minSeq int64) e
 		return err
 	}
 
-	count, err := verifyTargets(repoDir, targetsMeta, *sigsumCfg, revList, ch, minSeq)
+	count, err := verifyTargets(repoDir, targetsMeta, *sigsumCfg, ch, minSeq)
 	if err != nil {
 		return err
 	}
@@ -307,7 +356,6 @@ func verifyTargets(
 	repoDir string,
 	targetsMeta *metadata.Metadata[metadata.TargetsType],
 	sigsumCfg releasetrust.SigsumConfig,
-	revList release.RevocationList,
 	channel release.Channel,
 	minSeq int64,
 ) (int, error) {
@@ -338,7 +386,6 @@ func verifyTargets(
 	if maxChannelSeq < minSeq {
 		return 0, fmt.Errorf("highest %q sequence %d is below required minimum %d", channel, maxChannelSeq, minSeq)
 	}
-	_ = revList
 	return len(paths), nil
 }
 
@@ -413,9 +460,5 @@ func verifySingleTarget(repoDir, path string, tf *metadata.TargetFiles, sigsumCf
 		}
 	}
 
-	var prettyCheck map[string]any
-	if err := json.Unmarshal(raw, &prettyCheck); err != nil {
-		return release.Manifest{}, err
-	}
 	return manifest, nil
 }

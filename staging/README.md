@@ -2,10 +2,10 @@
 
 Published feed URL: `https://allodium-co.github.io/releases/staging`
 
-This directory holds the reviewed, committed TUF metadata for the U1 staging
-root. Online roles (`snapshot` and `timestamp`) are **not** committed here;
-they are re-signed daily by `.github/workflows/resign-staging.yml` and deployed
-directly to GitHub Pages from an Actions artifact without creating commits.
+This directory holds the reviewed, committed TUF metadata for the staging root.
+Online roles (`snapshot` and `timestamp`) are **not** committed here; they are
+re-signed daily by `.github/workflows/resign-staging.yml` and deployed directly
+to GitHub Pages from an Actions artifact without creating commits.
 
 ## Layout
 
@@ -16,13 +16,13 @@ directly to GitHub Pages from an Actions artifact without creating commits.
 | `revocations.json` | Yes | 2-of-3 staging root keys | 180 days (staging; CLI default 30 days) |
 | `holds/<sha256>.json` | Yes (when active) | 1-of-N root or targets key | 7 days |
 | `targets/releases/<channel>/<version>.json` (+ `<sha256>.<version>.json`) | Yes | Listed in `targets` | — |
-| `metadata/<N>.snapshot.json` | No (Actions artifact) | 1-of-1 online key (`STAGING_ONLINE_SIGNING_KEY`) | 30 days, re-signed daily |
-| `metadata/timestamp.json` | No (Actions artifact) | 1-of-1 online key (`STAGING_ONLINE_SIGNING_KEY`) | 7 days, re-signed daily |
+| `metadata/<N>.snapshot.json` | No (Actions artifact) | 1-of-1 online key (`STAGING_ONLINE_SIGNING_KEY` in `staging-signing` env) | 30 days, re-signed daily |
+| `metadata/timestamp.json` | No (Actions artifact) | 1-of-1 online key (`STAGING_ONLINE_SIGNING_KEY` in `staging-signing` env) | 7 days, re-signed daily |
 
 ## Sigsum mode
 
-`1.root.json` embeds `"x-allodium-sigsum": { "mode": "warn" }` for U1 staging.
-A root rotation (`2.root.json`) switches `mode` to `"required"` with pinned
+`1.root.json` embeds `"x-allodium-sigsum": { "mode": "warn" }` for staging. A
+root rotation (`2.root.json`) switches `mode` to `"required"` with pinned
 `policy` and `submit_keys` once Sigsum log submission is enabled.
 
 ## Verifying locally
@@ -38,10 +38,12 @@ release-verifier verify \
   --output json
 ```
 
-Check feed freshness (alarm threshold: 72 hours / 3 days before expiry):
+Check feed freshness across all roles (online roles >= 72h / 3d; offline roles
+`targets`, `revocations`, `root` >= 14d):
 
 ```bash
 ./scripts/check-feed-freshness.sh \
   --feed-url https://allodium-co.github.io/releases/staging \
-  --min-hours 72
+  --min-hours 72 \
+  --offline-min-days 14
 ```

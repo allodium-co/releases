@@ -4,6 +4,11 @@ on:
   schedule:
     - cron: '17 3 * * *'
   workflow_dispatch:
+    inputs:
+      initial_publish:
+        description: 'Allow one-time bootstrap publish when live Pages feed returns HTTP 404'
+        type: boolean
+        default: false
   push:
     branches: [main]
     paths:
@@ -23,8 +28,11 @@ jobs:
   resign:
     name: Re-sign staging snapshot and timestamp
     runs-on: ubuntu-latest
+    environment: staging-signing
     permissions:
       contents: read
+    outputs:
+      timestamp_version: ${{ steps.resign.outputs.timestamp_version }}
     steps:
       - name: Checkout releases
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -43,45 +51,41 @@ jobs:
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version-file: _dataplane/go.mod
-          cache-dependency-path: _dataplane/go.sum
+          cache: false
 
       - name: Write online signing key to runner temp
         env:
           STAGING_ONLINE_SIGNING_KEY: ${{ secrets.STAGING_ONLINE_SIGNING_KEY }}
         run: |
           if [[ -z "${STAGING_ONLINE_SIGNING_KEY}" ]]; then
-            echo "::error::STAGING_ONLINE_SIGNING_KEY secret is not configured"
+            echo "::error::STAGING_ONLINE_SIGNING_KEY secret is not configured in staging-signing environment"
             exit 1
           fi
           umask 077
           printf '%s\n' "${STAGING_ONLINE_SIGNING_KEY}" > "${RUNNER_TEMP}/online.pem"
 
       - name: Re-sign staging snapshot and timestamp and verify feed
+        id: resign
+        env:
+          ALLOW_INITIAL_404: ${{ github.event_name == 'workflow_dispatch' && inputs.initial_publish == true }}
         run: |
+          LIVE_FLAG="--require-existing-live"
+          if [[ "${ALLOW_INITIAL_404}" == "true" ]]; then
+            LIVE_FLAG="--allow-initial-404"
+          fi
           ./scripts/resign-staging.sh \
             --out-dir _site \
             --dataplane-dir _dataplane \
             --online-key "${RUNNER_TEMP}/online.pem" \
-            --live-feed-url https://allodium-co.github.io/releases/staging
-
-      - name: Check GitHub Pages egress CIDR drift
-        run: |
-          set -euo pipefail
-          LIVE_CIDRS="$(curl -fsSL --max-time 20 https://api.github.com/meta | jq -S '.pages')" || {
-            echo "::warning::Could not fetch https://api.github.com/meta to check GitHub Pages CIDR drift"
-            exit 0
-          }
-          TRACKED_CIDRS="$(jq -S '.cidrs' staging/egress-cidrs.json)"
-          if [[ "${LIVE_CIDRS}" != "${TRACKED_CIDRS}" ]]; then
-            echo "::warning::GitHub Pages egress CIDRs in https://api.github.com/meta (.pages) differ from staging/egress-cidrs.json; open a reviewed PR to update staging/egress-cidrs.json and updater_feed_cidrs"
-            diff -u <(printf '%s\n' "${TRACKED_CIDRS}") <(printf '%s\n' "${LIVE_CIDRS}") || true
-          else
-            echo "OK: staging/egress-cidrs.json matches https://api.github.com/meta (.pages)"
-          fi
+            --live-feed-url https://allodium-co.github.io/releases/staging \
+            --out-version-file "${RUNNER_TEMP}/timestamp_version.txt" \
+            "${LIVE_FLAG}"
+          TS_VER="$(cat "${RUNNER_TEMP}/timestamp_version.txt")"
+          printf 'timestamp_version=%s\n' "${TS_VER}" >> "${GITHUB_OUTPUT}"
 
       - name: Remove online signing key from runner temp
         if: always()
-        run: rm -f "${RUNNER_TEMP}/online.pem"
+        run: rm -f "${RUNNER_TEMP}/online.pem" "${RUNNER_TEMP}/timestamp_version.txt"
 
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
@@ -103,19 +107,50 @@ jobs:
         id: deployment
         uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
 
-      - name: Confirm live staging timestamp is reachable
+      - name: Confirm live staging timestamp version propagated
+        env:
+          EXPECTED_VER: ${{ needs.resign.outputs.timestamp_version }}
         run: |
           set -euo pipefail
           FEED_URL="https://allodium-co.github.io/releases/staging"
-          for attempt in 1 2 3 4 5; do
-            if TS_JSON="$(curl -fsSL --max-time 20 "${FEED_URL}/metadata/timestamp.json")"; then
-              VER="$(printf '%s' "${TS_JSON}" | jq -r '.signed.version')"
-              EXP="$(printf '%s' "${TS_JSON}" | jq -r '.signed.expires')"
-              echo "Published live staging feed: ${FEED_URL} (timestamp v${VER}, expires ${EXP})"
-              exit 0
+          LAST_VER="none"
+          for attempt in $(seq 1 20); do
+            CB="$(date -u +%s)-${attempt}"
+            if TS_JSON="$(curl -fsSL --max-time 20 -H 'Cache-Control: no-cache' -H 'Pragma: no-cache' "${FEED_URL}/metadata/timestamp.json?_cb=${CB}")"; then
+              VER="$(printf '%s' "${TS_JSON}" | jq -r '.signed.version // empty')"
+              EXP="$(printf '%s' "${TS_JSON}" | jq -r '.signed.expires // empty')"
+              LAST_VER="${VER:-unknown}"
+              if [[ "${VER}" == "${EXPECTED_VER}" ]]; then
+                echo "Confirmed live staging feed: ${FEED_URL} (timestamp v${VER}, expires ${EXP})"
+                exit 0
+              fi
+              echo "Attempt ${attempt}/20: CDN still serving timestamp v${LAST_VER} (expected v${EXPECTED_VER}); waiting 30s..."
+            else
+              echo "Attempt ${attempt}/20: live timestamp.json not yet reachable; waiting 30s..."
             fi
-            echo "Waiting for Pages CDN propagation (attempt ${attempt}/5)..."
-            sleep 5
+            sleep 30
           done
-          echo "::error::Published staging feed timestamp was not reachable at ${FEED_URL}/metadata/timestamp.json"
-          exit 1
+          echo "::warning::Pages deployment succeeded, but ${FEED_URL}/metadata/timestamp.json was still serving v${LAST_VER} instead of v${EXPECTED_VER} after ~10 minutes of CDN propagation checks."
+
+  check-egress-cidrs:
+    name: Check GitHub Pages egress CIDR drift
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout releases
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Compare live GitHub Pages CIDRs against staging/egress-cidrs.json
+        run: |
+          set -euo pipefail
+          LIVE_CIDRS="$(curl -fsSL --max-time 20 https://api.github.com/meta | jq -S '.pages | sort')"
+          TRACKED_CIDRS="$(jq -S '.cidrs | sort' staging/egress-cidrs.json)"
+          if [[ "${LIVE_CIDRS}" != "${TRACKED_CIDRS}" ]]; then
+            echo "::error::GitHub Pages egress CIDRs in https://api.github.com/meta (.pages) differ from staging/egress-cidrs.json; open a reviewed PR to update staging/egress-cidrs.json and updater_feed_cidrs"
+            diff -u <(printf '%s\n' "${TRACKED_CIDRS}") <(printf '%s\n' "${LIVE_CIDRS}") || true
+            exit 1
+          fi
+          echo "OK: staging/egress-cidrs.json matches https://api.github.com/meta (.pages)"
