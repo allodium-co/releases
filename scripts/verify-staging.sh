@@ -28,6 +28,7 @@ done
 if [[ -z "$DATAPLANE_DIR" ]]; then
   usage
 fi
+DATAPLANE_DIR="$(cd "$DATAPLANE_DIR" && pwd)"
 
 echo "==> Checking repository hygiene"
 if [[ -e "${REPO_ROOT}/.claude" || -e "${REPO_ROOT}/CLAUDE.md" ]]; then
@@ -265,14 +266,17 @@ GOEOF
   HTTP_PID=$!
   sleep 1
 
-  "${SCRIPT_DIR}/resign-staging.sh" \
-    --staging-dir "$EPH_REPO" \
-    --out-dir "${TMP_DIR}/out-recovered" \
-    --dataplane-dir "$DATAPLANE_DIR" \
-    --online-key "${KEYS_DIR}/online.pem" \
-    --live-feed-url "http://127.0.0.1:${PORT}/staging" \
-    --require-existing-live \
-    --out-version-file "${TMP_DIR}/recovered-ver.txt"
+  (
+    cd "$TMP_DIR"
+    "${SCRIPT_DIR}/resign-staging.sh" \
+      --staging-dir "$EPH_REPO" \
+      --out-dir out-recovered \
+      --dataplane-dir "$DATAPLANE_DIR" \
+      --online-key "${KEYS_DIR}/online.pem" \
+      --live-feed-url "http://127.0.0.1:${PORT}/staging" \
+      --require-existing-live \
+      --out-version-file "${TMP_DIR}/recovered-ver.txt"
+  )
 
   RECOVERED_VER="$(cat "${TMP_DIR}/recovered-ver.txt")"
   if [[ "$RECOVERED_VER" != "2" ]]; then
