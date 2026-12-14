@@ -1277,8 +1277,9 @@ EOF
   echo "OK: main verification rejects committed holds/, online metadata, and malformed hold-lifts/"
 
   # 21. Published holds-index verification catches missing/extra holds, index tampering,
-  #     missing retained N-1 index, unexpected unversioned index, and missing indexed live holds.
-  for tamper_case in missing-hold extra-hold tampered-index missing-prev-index unversioned-index; do
+  #     missing retained N-1 index, bad retained snapshot signature, unexpected unversioned index,
+  #     and missing/mismatched indexed live holds.
+  for tamper_case in missing-hold extra-hold tampered-index missing-prev-index bad-prev-snap-sig unversioned-index; do
     BAD_FEED="${TMP_DIR}/feed-bad-${tamper_case}"
     cp -R "${TMP_DIR}/out-held/staging" "$BAD_FEED"
     case "$tamper_case" in
@@ -1293,6 +1294,10 @@ EOF
         ;;
       missing-prev-index)
         rm -f "${BAD_FEED}/metadata/2.holds-index.json"
+        ;;
+      bad-prev-snap-sig)
+        jq '.signatures[0].sig = "0000000000000000000000000000000000000000000000000000000000000000"' "${BAD_FEED}/metadata/2.snapshot.json" > "${BAD_FEED}/metadata/2.snapshot.json.tmp"
+        mv "${BAD_FEED}/metadata/2.snapshot.json.tmp" "${BAD_FEED}/metadata/2.snapshot.json"
         ;;
       unversioned-index)
         cp "${BAD_FEED}/metadata/3.holds-index.json" "${BAD_FEED}/metadata/holds-index.json"
@@ -1445,4 +1450,95 @@ PY
     exit 1
   fi
   echo "OK: online key rotation (root v2 key B with retained key-A snapshots/indexes) published and verified cleanly"
+
+  # 23. Root rollback (live has 2.root.json, committed tree reverted to v1 only)
+  #     and junk/mismatched live root (HTTP 200) MUST both fail closed.
+  PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
+  python3 -m http.server "$PORT" --bind 127.0.0.1 --directory "${TMP_DIR}/out-rotated-online" >/dev/null 2>&1 &
+  HTTP_PID=$!
+  sleep 1
+
+  if "${SCRIPT_DIR}/resign-staging.sh" \
+    --staging-dir "$EPH_REPO" \
+    --main-dir "$REPO_ROOT" \
+    --holds-dir "$EPH_HOLDS" \
+    --out-dir "${TMP_DIR}/out-should-fail-root-rollback" \
+    --dataplane-dir "$DATAPLANE_DIR" \
+    --online-key "${KEYS_DIR}/online.pem" \
+    --live-feed-url "http://127.0.0.1:${PORT}/staging" \
+    --require-existing-live >/dev/null 2>&1; then
+    echo "ERROR: resign-staging.sh must fail closed when live feed has a higher root version missing from committed tree" >&2
+    exit 1
+  fi
+
+  kill "$HTTP_PID" 2>/dev/null || true
+  wait "$HTTP_PID" 2>/dev/null || true
+  HTTP_PID=""
+
+  JUNK_ROOT_SITE="${TMP_DIR}/site-junk-live-root"
+  cp -R "${TMP_DIR}/out-v1" "$JUNK_ROOT_SITE"
+  printf '{"junk":true}\n' > "${JUNK_ROOT_SITE}/staging/metadata/1.root.json"
+  PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
+  python3 -m http.server "$PORT" --bind 127.0.0.1 --directory "$JUNK_ROOT_SITE" >/dev/null 2>&1 &
+  HTTP_PID=$!
+  sleep 1
+
+  if "${SCRIPT_DIR}/resign-staging.sh" \
+    --staging-dir "$EPH_REPO" \
+    --main-dir "$REPO_ROOT" \
+    --holds-dir "$EPH_HOLDS_EMPTY" \
+    --out-dir "${TMP_DIR}/out-should-fail-junk-root" \
+    --dataplane-dir "$DATAPLANE_DIR" \
+    --online-key "${KEYS_DIR}/online.pem" \
+    --live-feed-url "http://127.0.0.1:${PORT}/staging" \
+    --require-existing-live >/dev/null 2>&1; then
+    echo "ERROR: resign-staging.sh must fail closed when live root bytes differ from committed root" >&2
+    exit 1
+  fi
+
+  kill "$HTTP_PID" 2>/dev/null || true
+  wait "$HTTP_PID" 2>/dev/null || true
+  HTTP_PID=""
+  echo "OK: root rollback and mismatched/junk live root both failed closed"
+
+  # 24. Pre-sign prune: a hold accepted by verify-holds that expires before
+  #     allodium-release sign snapshot is dropped before signing and publish succeeds.
+  EPH_HOLDS_EXPIRING="${TMP_DIR}/holds-expiring-mid-run"
+  mkdir -p "${EPH_HOLDS_EXPIRING}/.github/workflows" "${EPH_HOLDS_EXPIRING}/staging/holds"
+  cp "${REPO_ROOT}/.github/workflows/holds-publish.yml" "${EPH_HOLDS_EXPIRING}/.github/workflows/holds-publish.yml"
+  (
+    cd "$DATAPLANE_DIR"
+    go run "${TMP_DIR}/sign_targets.go" \
+      sign-custom-hold \
+      "${EPH_HOLDS_EXPIRING}/staging/holds/${LATEST_HEX}.json" \
+      "$LATEST_DIGEST" \
+      "hold expiring between verify-holds and sign snapshot" \
+      "${KEYS_DIR}/t1.pem" \
+      0 \
+      15
+  )
+
+  PRESIGN_LOG="$(RESIGN_PRE_SIGN_SLEEP_SEC=16 "${SCRIPT_DIR}/resign-staging.sh" \
+    --staging-dir "$EPH_REPO" \
+    --main-dir "$REPO_ROOT" \
+    --holds-dir "$EPH_HOLDS_EXPIRING" \
+    --out-dir "${TMP_DIR}/out-presign-expired" \
+    --dataplane-dir "$DATAPLANE_DIR" \
+    --online-key "${KEYS_DIR}/online.pem" \
+    --live-feed-url "")"
+  printf '%s\n' "$PRESIGN_LOG"
+
+  if [[ "$PRESIGN_LOG" != *"published_staging=1"* ]]; then
+    echo "ERROR: expected verify-holds to accept short-lived hold before mid-run expiry" >&2
+    exit 1
+  fi
+  if [[ "$PRESIGN_LOG" != *"Dropped 1 expired hold(s) prior to snapshot signing"* ]]; then
+    echo "ERROR: expected pre-sign prune to drop the mid-run expired hold" >&2
+    exit 1
+  fi
+  if [[ -e "${TMP_DIR}/out-presign-expired/staging/holds" ]] || [[ "$(cat "${TMP_DIR}/out-presign-expired/staging/metadata/1.holds-index.json")" != '{"schema":1,"holds":{}}' ]]; then
+    echo "ERROR: mid-run expired hold must be absent from holds/ and 1.holds-index.json" >&2
+    exit 1
+  fi
+  echo "OK: hold expiring between verify-holds and sign snapshot was pruned cleanly and publish succeeded"
 fi

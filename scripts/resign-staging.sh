@@ -153,26 +153,44 @@ if [[ -n "$LIVE_FEED_URL" ]]; then
       -o "${WORK_TMP}/live-snapshot.json" \
       "${LIVE_FEED_URL}/metadata/${OLD_SNAP_VER}.snapshot.json?_cb=${CACHE_BUST}"
 
-    # Determine the latest root version currently published on the live feed so
-    # PREV_FEED_DIR reflects the actual live root during a root rotation.
+    # Probe and verify all live root versions against the committed tree so a
+    # root rollback on main (or a junk/mismatched live root response) fails
+    # closed, and so PREV_FEED_DIR reflects the actual live root during rotation.
+    LIVE_ROOTS_DIR="${WORK_TMP}/live-roots"
+    mkdir -p "$LIVE_ROOTS_DIR"
     NEXT_ROOT_VER=1
     while true; do
+      LIVE_ROOT_FILE="${LIVE_ROOTS_DIR}/${NEXT_ROOT_VER}.root.json"
       ROOT_CODE="$(curl -sSL --max-time 20 \
         -H 'Cache-Control: no-cache' \
         -H 'Pragma: no-cache' \
-        -o /dev/null \
+        -o "$LIVE_ROOT_FILE" \
         -w '%{http_code}' \
         "${LIVE_FEED_URL}/metadata/${NEXT_ROOT_VER}.root.json?_cb=${CACHE_BUST}")"
       if [[ "$ROOT_CODE" == "200" ]]; then
+        COMMITTED_ROOT_FILE="${STAGING_DIR}/metadata/${NEXT_ROOT_VER}.root.json"
+        if [[ ! -f "$COMMITTED_ROOT_FILE" ]]; then
+          echo "ERROR: live feed has metadata/${NEXT_ROOT_VER}.root.json, which is missing from committed ${STAGING_DIR}/metadata/; refusing root rollback" >&2
+          exit 1
+        fi
+        if ! cmp -s "$LIVE_ROOT_FILE" "$COMMITTED_ROOT_FILE"; then
+          echo "ERROR: live metadata/${NEXT_ROOT_VER}.root.json differs from committed ${STAGING_DIR}/metadata/${NEXT_ROOT_VER}.root.json; refusing mismatched or corrupt live root" >&2
+          exit 1
+        fi
         LIVE_ROOT_VER="$NEXT_ROOT_VER"
         NEXT_ROOT_VER=$((NEXT_ROOT_VER + 1))
       elif [[ "$ROOT_CODE" == "404" ]]; then
+        rm -f "$LIVE_ROOT_FILE"
         break
       else
         echo "ERROR: failed to probe live metadata/${NEXT_ROOT_VER}.root.json (HTTP ${ROOT_CODE})" >&2
         exit 1
       fi
     done
+    if (( LIVE_ROOT_VER < 1 )); then
+      echo "ERROR: live feed is missing metadata/1.root.json; refusing to publish" >&2
+      exit 1
+    fi
 
     OLD_INDEX_VER="$(jq -r '.signed.meta["holds-index.json"].version // empty' "${WORK_TMP}/live-snapshot.json")"
     if [[ -n "$OLD_INDEX_VER" ]]; then
@@ -442,13 +460,17 @@ ACTIVE_HOLD_COUNT="$(find "$ACTIVE_HOLDS_DIR" -maxdepth 1 -type f -name '*.json'
 if (( ACTIVE_HOLD_COUNT > 0 )); then
   mkdir -p "${OUT_DIR}/staging/holds"
   cp "${ACTIVE_HOLDS_DIR}/"*.json "${OUT_DIR}/staging/holds/"
+  if [[ -n "${RESIGN_PRE_SIGN_SLEEP_SEC:-}" && "${RESIGN_PRE_SIGN_SLEEP_SEC}" =~ ^[0-9]+$ && "${RESIGN_PRE_SIGN_SLEEP_SEC}" -gt 0 ]]; then
+    sleep "${RESIGN_PRE_SIGN_SLEEP_SEC}"
+  fi
   # Drop any hold that expired between verify-holds and snapshot signing so no
   # expired file is left behind in holds/ out of sync with the snapshot index.
-  python3 - "${OUT_DIR}/staging/holds" <<'PY'
+  DROPPED_EXPIRED="$(python3 - "${OUT_DIR}/staging/holds" <<'PY'
 import datetime as dt, json, os, sys
 
 holds_dir = sys.argv[1]
 now = dt.datetime.now(dt.timezone.utc)
+dropped = 0
 for name in sorted(os.listdir(holds_dir)):
     if not name.endswith(".json"):
         continue
@@ -458,7 +480,13 @@ for name in sorted(os.listdir(holds_dir)):
     exp = dt.datetime.fromisoformat(exp_raw.replace("Z", "+00:00")).astimezone(dt.timezone.utc)
     if now >= exp:
         os.remove(p)
+        dropped += 1
+print(dropped)
 PY
+)"
+  if (( DROPPED_EXPIRED > 0 )); then
+    echo "==> Dropped ${DROPPED_EXPIRED} expired hold(s) prior to snapshot signing"
+  fi
   ACTIVE_HOLD_COUNT="$(find "${OUT_DIR}/staging/holds" -maxdepth 1 -type f -name '*.json' | wc -l | tr -d ' ')"
   if (( ACTIVE_HOLD_COUNT == 0 )); then
     rmdir "${OUT_DIR}/staging/holds"

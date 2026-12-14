@@ -275,18 +275,29 @@ func verifyCommittedRepo(repoDir, pinnedPath, channelStr string, minSeq int64) e
 }
 
 func verifyRootChain(metaDir, pinnedPath string, now time.Time) (*trustedmetadata.TrustedMetadata, string, error) {
+	tm, _, latestPath, err := verifyRootChainHistory(metaDir, pinnedPath, now)
+	return tm, latestPath, err
+}
+
+func verifyRootChainHistory(metaDir, pinnedPath string, now time.Time) (*trustedmetadata.TrustedMetadata, []*metadata.Metadata[metadata.RootType], string, error) {
 	if pinnedPath == "" {
 		pinnedPath = filepath.Join(metaDir, "1.root.json")
 	}
 	pinnedBytes, err := os.ReadFile(pinnedPath)
 	if err != nil {
-		return nil, "", fmt.Errorf("read pinned root %s: %w", pinnedPath, err)
+		return nil, nil, "", fmt.Errorf("read pinned root %s: %w", pinnedPath, err)
 	}
 	tm, err := trustedmetadata.New(pinnedBytes)
 	if err != nil {
-		return nil, "", fmt.Errorf("verify pinned root: %w", err)
+		return nil, nil, "", fmt.Errorf("verify pinned root: %w", err)
 	}
 	tm.RefTime = now
+
+	pinnedParsed, err := metadata.Root().FromBytes(pinnedBytes)
+	if err != nil {
+		return nil, nil, "", fmt.Errorf("parse pinned root: %w", err)
+	}
+	history := []*metadata.Metadata[metadata.RootType]{pinnedParsed}
 
 	latestPath := pinnedPath
 	for nextVer := tm.Root.Signed.Version + 1; ; nextVer++ {
@@ -296,20 +307,25 @@ func verifyRootChain(metaDir, pinnedPath string, now time.Time) (*trustedmetadat
 			break
 		}
 		if err != nil {
-			return nil, "", fmt.Errorf("read root v%d: %w", nextVer, err)
+			return nil, nil, "", fmt.Errorf("read root v%d: %w", nextVer, err)
 		}
 		if _, err := tm.UpdateRoot(raw); err != nil {
-			return nil, "", fmt.Errorf("verify root v%d: %w", nextVer, err)
+			return nil, nil, "", fmt.Errorf("verify root v%d: %w", nextVer, err)
 		}
+		parsed, err := metadata.Root().FromBytes(raw)
+		if err != nil {
+			return nil, nil, "", fmt.Errorf("parse root v%d: %w", nextVer, err)
+		}
+		history = append(history, parsed)
 		latestPath = nextPath
 	}
 	if tm.Root.Signed.IsExpired(now) {
-		return nil, "", fmt.Errorf("root v%d expired at %s", tm.Root.Signed.Version, tm.Root.Signed.Expires.Format(time.RFC3339))
+		return nil, nil, "", fmt.Errorf("root v%d expired at %s", tm.Root.Signed.Version, tm.Root.Signed.Expires.Format(time.RFC3339))
 	}
 	if !tm.Root.Signed.ConsistentSnapshot {
-		return nil, "", errors.New("root must enable consistent_snapshot")
+		return nil, nil, "", errors.New("root must enable consistent_snapshot")
 	}
-	return tm, latestPath, nil
+	return tm, history, latestPath, nil
 }
 
 func verifyLatestTargets(metaDir string, root *metadata.Metadata[metadata.RootType], now time.Time) (*metadata.Metadata[metadata.TargetsType], string, error) {
@@ -1051,7 +1067,7 @@ func checkJSONValueKeys(dec *json.Decoder) error {
 func verifyPublishedHoldsIndex(feedDir, pinnedPath string) error {
 	now := time.Now().UTC()
 	metaDir := filepath.Join(feedDir, "metadata")
-	tm, _, err := verifyRootChain(metaDir, pinnedPath, now)
+	tm, rootHistory, _, err := verifyRootChainHistory(metaDir, pinnedPath, now)
 	if err != nil {
 		return err
 	}
@@ -1132,12 +1148,27 @@ func verifyPublishedHoldsIndex(feedDir, pinnedPath string) error {
 		if snapMeta.Signed.Version != v {
 			return fmt.Errorf("snapshot v%d has signed.version=%d", v, snapMeta.Signed.Version)
 		}
-		// Only verify the newest snapshot's signature against the latest root;
-		// older retained snapshots (N-1, N-2) may have been signed with a
-		// previous online key before a root rotation.
+		// Verify the newest snapshot against the latest root. Older retained
+		// snapshots (N-1, N-2) are authenticated against the verified root
+		// chain newest-first so an online key rotation does not jam publishing
+		// while still rejecting unauthenticated retained snapshots.
 		if v == latestSnapVer {
 			if err := tm.Root.VerifyDelegate(metadata.SNAPSHOT, snapMeta); err != nil {
 				return fmt.Errorf("verify snapshot v%d signature: %w", v, err)
+			}
+		} else {
+			var verifiedByRoot bool
+			var lastErr error
+			for i := len(rootHistory) - 1; i >= 0; i-- {
+				if err := rootHistory[i].VerifyDelegate(metadata.SNAPSHOT, snapMeta); err == nil {
+					verifiedByRoot = true
+					break
+				} else {
+					lastErr = err
+				}
+			}
+			if !verifiedByRoot {
+				return fmt.Errorf("verify retained snapshot v%d signature against committed root chain: %w", v, lastErr)
 			}
 		}
 		idxMeta := snapMeta.Signed.Meta[holdsIndexMetaKey]
