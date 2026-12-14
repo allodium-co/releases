@@ -19,7 +19,12 @@ DATAPLANE_DIR=""
 ONLINE_KEY=""
 LIVE_FEED_URL="https://allodium-co.github.io/releases/staging"
 SNAPSHOT_EXPIRES_DAYS=30
-TIMESTAMP_EXPIRES_DAYS=7
+# The timestamp expiry bounds the freeze window: a mirror or cache replaying an
+# old but still valid timestamp.json can hide a newly published hold for at
+# most this long. Holds last up to 7 days, so the timestamp must be much
+# shorter. The scheduled workflow re-signs daily so the feed never goes stale.
+MAX_TIMESTAMP_EXPIRES_DAYS=2
+TIMESTAMP_EXPIRES_DAYS=2
 MIN_FRESHNESS_HOURS=72
 OFFLINE_MIN_DAYS=14
 ALLOW_INITIAL_404=0
@@ -36,8 +41,8 @@ usage: resign-staging.sh --out-dir <dir> --dataplane-dir <dir> --online-key <pem
   --skip-invalid-holds              skip invalid entries in --holds-dir with ::error:: annotations
   --live-feed-url <url>             live Pages feed URL to preserve monotonic versions and live holds (empty disables fetch)
   --snapshot-expires-days <n>       snapshot expiry in days (default: 30)
-  --timestamp-expires-days <n>      timestamp expiry in days (default: 7)
-  --min-freshness-hours <n>         online freshness assertion threshold in hours (default: 72)
+  --timestamp-expires-days <n>      timestamp expiry in days (default and maximum: 2)
+  --min-freshness-hours <n>         snapshot freshness assertion threshold in hours (default: 72)
   --offline-min-days <n>            offline freshness assertion threshold in days (default: 14)
   --require-existing-live           fail if live feed returns 404 (default)
   --allow-initial-404               allow HTTP 404 from live feed (one-time bootstrap publish only)
@@ -72,6 +77,13 @@ done
 if [[ -z "$OUT_DIR" || -z "$DATAPLANE_DIR" || -z "$ONLINE_KEY" ]]; then
   usage
 fi
+if [[ ! "$TIMESTAMP_EXPIRES_DAYS" =~ ^[0-9]+$ ]] || (( 10#$TIMESTAMP_EXPIRES_DAYS < 1 || 10#$TIMESTAMP_EXPIRES_DAYS > MAX_TIMESTAMP_EXPIRES_DAYS )); then
+  echo "ERROR: --timestamp-expires-days must be an integer between 1 and ${MAX_TIMESTAMP_EXPIRES_DAYS} (got '${TIMESTAMP_EXPIRES_DAYS}'); a longer timestamp widens the window in which a replayed timestamp can hide a hold" >&2
+  exit 2
+fi
+# Post-sign assertion on the freshly signed timestamp: it must have nearly its
+# full expiry left (12h of slack for the verification steps in between).
+MIN_TIMESTAMP_FRESHNESS_HOURS=$(( 10#$TIMESTAMP_EXPIRES_DAYS * 24 - 12 ))
 STAGING_DIR="$(cd "$STAGING_DIR" && pwd)"
 MAIN_DIR="$(cd "$MAIN_DIR" && pwd)"
 DATAPLANE_DIR="$(cd "$DATAPLANE_DIR" && pwd)"
@@ -597,10 +609,12 @@ if [[ -n "$PREV_FEED_DIR" ]]; then
   VERIFY_TMP=""
 fi
 
-echo "==> Verifying assembled feed freshness (online >= ${MIN_FRESHNESS_HOURS}h, offline >= ${OFFLINE_MIN_DAYS}d)"
+echo "==> Verifying assembled feed freshness (timestamp ${MIN_TIMESTAMP_FRESHNESS_HOURS}h..$((MAX_TIMESTAMP_EXPIRES_DAYS * 24))h, snapshot >= ${MIN_FRESHNESS_HOURS}h, offline >= ${OFFLINE_MIN_DAYS}d)"
 "${SCRIPT_DIR}/check-feed-freshness.sh" \
   --feed-dir "${OUT_DIR}/staging" \
   --min-hours "$MIN_FRESHNESS_HOURS" \
+  --timestamp-min-hours "$MIN_TIMESTAMP_FRESHNESS_HOURS" \
+  --timestamp-max-hours "$((MAX_TIMESTAMP_EXPIRES_DAYS * 24))" \
   --offline-min-days "$OFFLINE_MIN_DAYS"
 
 echo "==> Staging feed artifact ready at ${OUT_DIR} (timestamp v${NEW_TS_VER}, snapshot v${NEW_SNAP_VER})"
