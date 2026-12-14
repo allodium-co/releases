@@ -14,7 +14,8 @@ to GitHub Pages from an Actions artifact without creating commits.
 | `metadata/<N>.root.json` (+ `root.json`) | Yes | 2-of-3 staging root keys | 365 days |
 | `metadata/<N>.targets.json` (+ `targets.json`) | Yes | 2-of-3 staging targets keys | 180 days |
 | `revocations.json` | Yes | 2-of-3 staging root keys | 180 days (staging; CLI default 30 days) |
-| `holds/<sha256>.json` | Yes (when active) | 1-of-N root or targets key | 7 days |
+| `holds/<sha256>.json` | Yes (on `holds` branch, when active; never on `main`) | 1-of-N root or targets key | <= 7 days |
+| `hold-lifts/<sha256>.json` | Yes (on `main`, when lifting a hold early) | Merged on `main` (code-owner review; admin bypass weakens only hold brake, not 2-of-3 release lock) | — |
 | `targets/releases/<channel>/<version>.json` (+ `<sha256>.<version>.json`) | Yes | Listed in `targets` | — |
 | `charts/<name>-<version>.tgz` | Yes | Digest-pinned in release manifest | — |
 | `metadata/<N>.snapshot.json` | No (Actions artifact) | 1-of-1 online key (`STAGING_ONLINE_SIGNING_KEY` in `staging-signing` env) | 30 days, re-signed daily |

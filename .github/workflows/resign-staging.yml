@@ -16,7 +16,13 @@ on:
       - 'scripts/resign-staging.sh'
       - 'scripts/check-feed-freshness.sh'
       - 'scripts/verify_committed.go'
+      - 'scripts/verify-holds.sh'
       - '.github/workflows/resign-staging.yml'
+      - '.github/workflows/holds-publish.yml'
+  workflow_run:
+    workflows: ['Publish holds trigger']
+    types: [completed]
+    branches: [holds]
 
 permissions: {}
 
@@ -27,16 +33,53 @@ concurrency:
 jobs:
   resign:
     name: Re-sign staging snapshot and timestamp
+    if: ${{ github.event_name != 'workflow_run' || (github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_branch == 'holds' && github.event.workflow_run.head_repository.full_name == github.repository) }}
     runs-on: ubuntu-latest
     environment: staging-signing
     permissions:
       contents: read
     outputs:
       timestamp_version: ${{ steps.resign.outputs.timestamp_version }}
+      main_sha: ${{ steps.resolve-refs.outputs.main_sha }}
+      holds_sha: ${{ steps.resolve-refs.outputs.holds_sha }}
     steps:
-      - name: Checkout releases
+      - name: Resolve live main and holds refs
+        id: resolve-refs
+        run: |
+          set -euo pipefail
+          LS_OUT="$(git ls-remote --heads "https://github.com/${GITHUB_REPOSITORY}.git" refs/heads/main refs/heads/holds)"
+          MAIN_SHA="$(printf '%s\n' "${LS_OUT}" | awk '$2 == "refs/heads/main" {print $1; exit}')"
+          HOLDS_SHA="$(printf '%s\n' "${LS_OUT}" | awk '$2 == "refs/heads/holds" {print $1; exit}')"
+
+          if [[ -z "${MAIN_SHA}" || ! "${MAIN_SHA}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Failed to resolve valid refs/heads/main SHA from origin (got: '${MAIN_SHA}')"
+            exit 1
+          fi
+          if [[ "${MAIN_SHA}" != "${GITHUB_SHA}" ]]; then
+            echo "::error::Stale workflow run: checked-out main (${GITHUB_SHA}) differs from live refs/heads/main (${MAIN_SHA}); refusing to publish stale metadata"
+            exit 1
+          fi
+          if [[ -z "${HOLDS_SHA}" || ! "${HOLDS_SHA}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Required branch refs/heads/holds is missing or invalid on origin (got: '${HOLDS_SHA}'); refusing to fail open without holds"
+            exit 1
+          fi
+
+          printf 'main_sha=%s\n' "${MAIN_SHA}" >> "${GITHUB_OUTPUT}"
+          printf 'holds_sha=%s\n' "${HOLDS_SHA}" >> "${GITHUB_OUTPUT}"
+
+      - name: Checkout releases (main)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          ref: ${{ steps.resolve-refs.outputs.main_sha }}
+          persist-credentials: false
+
+      - name: Checkout holds branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ steps.resolve-refs.outputs.holds_sha }}
+          path: _holds
+          submodules: false
+          lfs: false
           persist-credentials: false
 
       - name: Checkout dataplane signing CLI and verifier (pinned)
@@ -52,6 +95,48 @@ jobs:
         with:
           go-version-file: _dataplane/go.mod
           cache: false
+
+      - name: Validate holds branch and stage verified holds before loading signing key
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          rm -rf "${RUNNER_TEMP}/holds-overlay"
+          mkdir -p "${RUNNER_TEMP}/holds-overlay/staging/holds"
+          VERIFY_ARGS=()
+          if [[ "${EVENT_NAME}" != "workflow_run" ]]; then
+            VERIFY_ARGS+=(--skip-invalid)
+          fi
+          ./scripts/verify-holds.sh \
+            --holds-dir _holds \
+            --main-dir . \
+            --dataplane-dir _dataplane \
+            --out-active-staging-holds "${RUNNER_TEMP}/holds-overlay/staging/holds" \
+            ${VERIFY_ARGS[@]+"${VERIFY_ARGS[@]}"}
+          rm -rf _holds
+
+      - name: Confirm main and holds refs have not moved before signing
+        env:
+          EXPECTED_MAIN_SHA: ${{ steps.resolve-refs.outputs.main_sha }}
+          EXPECTED_HOLDS_SHA: ${{ steps.resolve-refs.outputs.holds_sha }}
+        run: |
+          set -euo pipefail
+          CHECKED_OUT_MAIN="$(git rev-parse HEAD)"
+          if [[ "${CHECKED_OUT_MAIN}" != "${EXPECTED_MAIN_SHA}" ]]; then
+            echo "::error::Checked-out main (${CHECKED_OUT_MAIN}) does not match expected SHA (${EXPECTED_MAIN_SHA})"
+            exit 1
+          fi
+          LS_OUT="$(git ls-remote --heads "https://github.com/${GITHUB_REPOSITORY}.git" refs/heads/main refs/heads/holds)"
+          LIVE_MAIN_SHA="$(printf '%s\n' "${LS_OUT}" | awk '$2 == "refs/heads/main" {print $1; exit}')"
+          LIVE_HOLDS_SHA="$(printf '%s\n' "${LS_OUT}" | awk '$2 == "refs/heads/holds" {print $1; exit}')"
+          if [[ "${LIVE_MAIN_SHA}" != "${EXPECTED_MAIN_SHA}" ]]; then
+            echo "::error::refs/heads/main moved during run (checked out ${EXPECTED_MAIN_SHA}, live ${LIVE_MAIN_SHA}); refusing to sign stale metadata"
+            exit 1
+          fi
+          if [[ "${LIVE_HOLDS_SHA}" != "${EXPECTED_HOLDS_SHA}" ]]; then
+            echo "::error::refs/heads/holds moved during run (checked out ${EXPECTED_HOLDS_SHA}, live ${LIVE_HOLDS_SHA}); refusing to sign stale holds"
+            exit 1
+          fi
 
       - name: Write online signing key to runner temp
         env:
@@ -69,6 +154,7 @@ jobs:
         env:
           ALLOW_INITIAL_404: ${{ github.event_name == 'workflow_dispatch' && inputs.initial_publish == true }}
         run: |
+          set -euo pipefail
           LIVE_FLAG="--require-existing-live"
           if [[ "${ALLOW_INITIAL_404}" == "true" ]]; then
             LIVE_FLAG="--allow-initial-404"
@@ -78,14 +164,16 @@ jobs:
             --dataplane-dir _dataplane \
             --online-key "${RUNNER_TEMP}/online.pem" \
             --live-feed-url https://allodium-co.github.io/releases/staging \
+            --holds-dir "${RUNNER_TEMP}/holds-overlay" \
+            --allowed-trigger-workflow "" \
             --out-version-file "${RUNNER_TEMP}/timestamp_version.txt" \
             "${LIVE_FLAG}"
           TS_VER="$(cat "${RUNNER_TEMP}/timestamp_version.txt")"
           printf 'timestamp_version=%s\n' "${TS_VER}" >> "${GITHUB_OUTPUT}"
 
-      - name: Remove online signing key from runner temp
+      - name: Remove online signing key and staged holds from runner temp
         if: always()
-        run: rm -f "${RUNNER_TEMP}/online.pem" "${RUNNER_TEMP}/timestamp_version.txt"
+        run: rm -rf "${RUNNER_TEMP}/online.pem" "${RUNNER_TEMP}/timestamp_version.txt" "${RUNNER_TEMP}/holds-overlay" _holds
 
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
@@ -103,6 +191,67 @@ jobs:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
+      - name: Confirm live refs and timestamp version before deploying
+        env:
+          EXPECTED_MAIN_SHA: ${{ needs.resign.outputs.main_sha }}
+          EXPECTED_HOLDS_SHA: ${{ needs.resign.outputs.holds_sha }}
+          ARTIFACT_TS_VER: ${{ needs.resign.outputs.timestamp_version }}
+          ALLOW_INITIAL_404: ${{ github.event_name == 'workflow_dispatch' && inputs.initial_publish == true }}
+        run: |
+          set -euo pipefail
+          if [[ ! "${EXPECTED_MAIN_SHA}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Invalid expected main SHA from resign job: '${EXPECTED_MAIN_SHA}'"
+            exit 1
+          fi
+          if [[ ! "${EXPECTED_HOLDS_SHA}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Invalid expected holds SHA from resign job: '${EXPECTED_HOLDS_SHA}'"
+            exit 1
+          fi
+          if [[ ! "${ARTIFACT_TS_VER}" =~ ^[0-9]+$ ]]; then
+            echo "::error::Invalid artifact timestamp version from resign job: '${ARTIFACT_TS_VER}'"
+            exit 1
+          fi
+
+          LS_OUT="$(git ls-remote --heads "https://github.com/${GITHUB_REPOSITORY}.git" refs/heads/main refs/heads/holds)"
+          LIVE_MAIN_SHA="$(printf '%s\n' "${LS_OUT}" | awk '$2 == "refs/heads/main" {print $1; exit}')"
+          LIVE_HOLDS_SHA="$(printf '%s\n' "${LS_OUT}" | awk '$2 == "refs/heads/holds" {print $1; exit}')"
+          if [[ "${LIVE_MAIN_SHA}" != "${EXPECTED_MAIN_SHA}" ]]; then
+            echo "::error::refs/heads/main moved before deploy (signed ${EXPECTED_MAIN_SHA}, live ${LIVE_MAIN_SHA}); refusing to deploy stale artifact"
+            exit 1
+          fi
+          if [[ "${LIVE_HOLDS_SHA}" != "${EXPECTED_HOLDS_SHA}" ]]; then
+            echo "::error::refs/heads/holds moved before deploy (signed ${EXPECTED_HOLDS_SHA}, live ${LIVE_HOLDS_SHA}); refusing to deploy stale artifact"
+            exit 1
+          fi
+
+          FEED_URL="https://allodium-co.github.io/releases/staging"
+          CB="$(date -u +%s)-$$"
+          TMP_TS="$(mktemp)"
+          trap 'rm -f "${TMP_TS}"' EXIT
+          HTTP_CODE="$(curl -sSL --max-time 20 \
+            -H 'Cache-Control: no-cache' \
+            -H 'Pragma: no-cache' \
+            -o "${TMP_TS}" \
+            -w '%{http_code}' \
+            "${FEED_URL}/metadata/timestamp.json?_cb=${CB}")"
+          if [[ "${HTTP_CODE}" == "200" ]]; then
+            LIVE_TS_VER="$(jq -r '.signed.version // empty' "${TMP_TS}")"
+            if [[ -z "${LIVE_TS_VER}" || ! "${LIVE_TS_VER}" =~ ^[0-9]+$ ]]; then
+              echo "::error::Live timestamp.json is malformed; refusing to deploy"
+              exit 1
+            fi
+            if (( 10#${LIVE_TS_VER} >= 10#${ARTIFACT_TS_VER} )); then
+              echo "::error::Refusing to deploy stale artifact: live timestamp v${LIVE_TS_VER} >= artifact timestamp v${ARTIFACT_TS_VER}"
+              exit 1
+            fi
+            echo "Confirmed deploy monotonicity: live timestamp v${LIVE_TS_VER} < artifact v${ARTIFACT_TS_VER} (main=${LIVE_MAIN_SHA}, holds=${LIVE_HOLDS_SHA})"
+          elif [[ "${HTTP_CODE}" == "404" && "${ALLOW_INITIAL_404}" == "true" ]]; then
+            echo "Live feed returned HTTP 404 with initial_publish=true; allowing initial bootstrap deploy (artifact v${ARTIFACT_TS_VER})"
+          else
+            echo "::error::Failed to verify live timestamp.json before deploy (HTTP ${HTTP_CODE}); refusing to deploy"
+            exit 1
+          fi
+
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
@@ -130,10 +279,12 @@ jobs:
             fi
             sleep 30
           done
-          echo "::warning::Pages deployment succeeded, but ${FEED_URL}/metadata/timestamp.json was still serving v${LAST_VER} instead of v${EXPECTED_VER} after ~10 minutes of CDN propagation checks."
+          echo "::error::Pages deployment succeeded, but ${FEED_URL}/metadata/timestamp.json was still serving v${LAST_VER} instead of v${EXPECTED_VER} after ~10 minutes of CDN propagation checks."
+          exit 1
 
   check-egress-cidrs:
     name: Check GitHub Pages egress CIDR drift
+    if: ${{ github.event_name != 'workflow_run' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
