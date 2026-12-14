@@ -50,8 +50,8 @@ Re-derive the deterministic staging probe chart archive and verify its SHA-256:
 ```bash
 go run ./scripts/build_probe_chart.go \
   -name allodium-dataplane-compute \
-  -version 0.0.1-staging.2 \
-  -out /tmp/allodium-dataplane-compute-0.0.1-staging.2.tgz
+  -version 0.0.1-staging.3 \
+  -out /tmp/allodium-dataplane-compute-0.0.1-staging.3.tgz
 ```
 
 Check feed freshness across all roles (online roles >= 72h / 3d; offline roles

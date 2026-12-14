@@ -2,16 +2,16 @@
 	"signatures": [
 		{
 			"keyid": "ec417e7204342a6663e0b728b31c3baaf4bd122d27047586c2d050518afadf78",
-			"sig": "3045022100e13becb47de904c73ca17ade9d30a6870ade6089e409b719fd6161ebc419315e0220331587f9d25bbc2a797ceaa061a94d15d7382f4a291b4bd7e618d8900a4fd06a"
+			"sig": "304502201edc403dce1d04fac22b20d87a656c96b8bdeb4adc848941d0da499e9723400b022100afcae2273828a084ef71b221efa30ac111b499608707943c410f3f55f0604c23"
 		},
 		{
 			"keyid": "e736acc3fb69535e3571c44fb95afd72074ddf5588989240b9a21e0de7d83481",
-			"sig": "3046022100f9cf6ae1f69181a62eedbab3f3afe8c180e525e688672c6c640306e2dbe7923e022100a16b23404bd5d5e8ee77fbb58713fcb42602f421e6b64e15daed6fa6484d7738"
+			"sig": "304402206f04619fca68740b9258a9baae8c411656398b3eba3076f1c0f5a37945d5cf0b0220036ca57a439b85859164968241594ad91d38f6c619bcebfd93ecf9103ec19f59"
 		}
 	],
 	"signed": {
 		"_type": "targets",
-		"expires": "2027-06-12T09:36:54Z",
+		"expires": "2027-06-12T10:02:22Z",
 		"spec_version": "1.0.37",
 		"targets": {
 			"releases/stable/0.0.1-staging.1.json": {
@@ -41,8 +41,22 @@
 					"sha256": "99d79a7b570f470438d581ab8f484d8e9e69e33a976bcb90f18d424694d67716"
 				},
 				"length": 705
+			},
+			"releases/stable/0.0.1-staging.3.json": {
+				"custom": {
+					"schema": 1,
+					"version": "0.0.1-staging.3",
+					"sequence": 3,
+					"channel": "stable",
+					"kind": "feature",
+					"requires_updater": 1
+				},
+				"hashes": {
+					"sha256": "b11b8fed723909e71a78709a50768d5a9387ac9114a508807bfdbfa1a3392c00"
+				},
+				"length": 708
 			}
 		},
-		"version": 2
+		"version": 3
 	}
 }

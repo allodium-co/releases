@@ -130,6 +130,10 @@ if [[ "$RUN_EPHEMERAL_E2E" == "1" ]]; then
     --repo "$EPH_REPO" \
     --manifest "${REPO_ROOT}/staging/targets/releases/stable/0.0.1-staging.2.json" >/dev/null
 
+  "$CLI_BIN" add-release \
+    --repo "$EPH_REPO" \
+    --manifest "${REPO_ROOT}/staging/targets/releases/stable/0.0.1-staging.3.json" >/dev/null
+
   cat > "${TMP_DIR}/sign_targets.go" <<'GOEOF'
 package main
 
@@ -210,11 +214,11 @@ GOEOF
     cd "$DATAPLANE_DIR"
     go run "${TMP_DIR}/sign_targets.go" \
       targets \
-      "${EPH_REPO}/metadata/2.targets.json" \
+      "${EPH_REPO}/metadata/3.targets.json" \
       "${KEYS_DIR}/t1.pem" \
       "${KEYS_DIR}/t2.pem"
   )
-  cp "${EPH_REPO}/metadata/2.targets.json" "${EPH_REPO}/metadata/targets.json"
+  cp "${EPH_REPO}/metadata/3.targets.json" "${EPH_REPO}/metadata/targets.json"
 
   # 1. Verify HTTP 404 fails closed when --require-existing-live is set (default).
   mkdir -p "${TMP_DIR}/empty-site"
