@@ -40,6 +40,8 @@ jobs:
       contents: read
     outputs:
       timestamp_version: ${{ steps.resign.outputs.timestamp_version }}
+      main_sha: ${{ steps.resolve-refs.outputs.main_sha }}
+      holds_sha: ${{ steps.resolve-refs.outputs.holds_sha }}
     steps:
       - name: Resolve live main and holds refs
         id: resolve-refs
@@ -189,6 +191,67 @@ jobs:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
+      - name: Confirm live refs and timestamp version before deploying
+        env:
+          EXPECTED_MAIN_SHA: ${{ needs.resign.outputs.main_sha }}
+          EXPECTED_HOLDS_SHA: ${{ needs.resign.outputs.holds_sha }}
+          ARTIFACT_TS_VER: ${{ needs.resign.outputs.timestamp_version }}
+          ALLOW_INITIAL_404: ${{ github.event_name == 'workflow_dispatch' && inputs.initial_publish == true }}
+        run: |
+          set -euo pipefail
+          if [[ ! "${EXPECTED_MAIN_SHA}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Invalid expected main SHA from resign job: '${EXPECTED_MAIN_SHA}'"
+            exit 1
+          fi
+          if [[ ! "${EXPECTED_HOLDS_SHA}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Invalid expected holds SHA from resign job: '${EXPECTED_HOLDS_SHA}'"
+            exit 1
+          fi
+          if [[ ! "${ARTIFACT_TS_VER}" =~ ^[0-9]+$ ]]; then
+            echo "::error::Invalid artifact timestamp version from resign job: '${ARTIFACT_TS_VER}'"
+            exit 1
+          fi
+
+          LS_OUT="$(git ls-remote --heads "https://github.com/${GITHUB_REPOSITORY}.git" refs/heads/main refs/heads/holds)"
+          LIVE_MAIN_SHA="$(printf '%s\n' "${LS_OUT}" | awk '$2 == "refs/heads/main" {print $1; exit}')"
+          LIVE_HOLDS_SHA="$(printf '%s\n' "${LS_OUT}" | awk '$2 == "refs/heads/holds" {print $1; exit}')"
+          if [[ "${LIVE_MAIN_SHA}" != "${EXPECTED_MAIN_SHA}" ]]; then
+            echo "::error::refs/heads/main moved before deploy (signed ${EXPECTED_MAIN_SHA}, live ${LIVE_MAIN_SHA}); refusing to deploy stale artifact"
+            exit 1
+          fi
+          if [[ "${LIVE_HOLDS_SHA}" != "${EXPECTED_HOLDS_SHA}" ]]; then
+            echo "::error::refs/heads/holds moved before deploy (signed ${EXPECTED_HOLDS_SHA}, live ${LIVE_HOLDS_SHA}); refusing to deploy stale artifact"
+            exit 1
+          fi
+
+          FEED_URL="https://allodium-co.github.io/releases/staging"
+          CB="$(date -u +%s)-$$"
+          TMP_TS="$(mktemp)"
+          trap 'rm -f "${TMP_TS}"' EXIT
+          HTTP_CODE="$(curl -sSL --max-time 20 \
+            -H 'Cache-Control: no-cache' \
+            -H 'Pragma: no-cache' \
+            -o "${TMP_TS}" \
+            -w '%{http_code}' \
+            "${FEED_URL}/metadata/timestamp.json?_cb=${CB}")"
+          if [[ "${HTTP_CODE}" == "200" ]]; then
+            LIVE_TS_VER="$(jq -r '.signed.version // empty' "${TMP_TS}")"
+            if [[ -z "${LIVE_TS_VER}" || ! "${LIVE_TS_VER}" =~ ^[0-9]+$ ]]; then
+              echo "::error::Live timestamp.json is malformed; refusing to deploy"
+              exit 1
+            fi
+            if (( 10#${LIVE_TS_VER} >= 10#${ARTIFACT_TS_VER} )); then
+              echo "::error::Refusing to deploy stale artifact: live timestamp v${LIVE_TS_VER} >= artifact timestamp v${ARTIFACT_TS_VER}"
+              exit 1
+            fi
+            echo "Confirmed deploy monotonicity: live timestamp v${LIVE_TS_VER} < artifact v${ARTIFACT_TS_VER} (main=${LIVE_MAIN_SHA}, holds=${LIVE_HOLDS_SHA})"
+          elif [[ "${HTTP_CODE}" == "404" && "${ALLOW_INITIAL_404}" == "true" ]]; then
+            echo "Live feed returned HTTP 404 with initial_publish=true; allowing initial bootstrap deploy (artifact v${ARTIFACT_TS_VER})"
+          else
+            echo "::error::Failed to verify live timestamp.json before deploy (HTTP ${HTTP_CODE}); refusing to deploy"
+            exit 1
+          fi
+
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
@@ -216,7 +279,8 @@ jobs:
             fi
             sleep 30
           done
-          echo "::warning::Pages deployment succeeded, but ${FEED_URL}/metadata/timestamp.json was still serving v${LAST_VER} instead of v${EXPECTED_VER} after ~10 minutes of CDN propagation checks."
+          echo "::error::Pages deployment succeeded, but ${FEED_URL}/metadata/timestamp.json was still serving v${LAST_VER} instead of v${EXPECTED_VER} after ~10 minutes of CDN propagation checks."
+          exit 1
 
   check-egress-cidrs:
     name: Check GitHub Pages egress CIDR drift

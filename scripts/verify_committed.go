@@ -378,10 +378,10 @@ func verifyRevocations(repoDir string, root *metadata.Metadata[metadata.RootType
 }
 
 type HoldLift struct {
-	Schema     int            `json:"schema"`
-	Digest     release.Digest `json:"digest"`
-	HoldSHA256 release.Digest `json:"hold_sha256"`
-	Reason     string         `json:"reason"`
+	Schema     int              `json:"schema"`
+	Digest     release.Digest   `json:"digest"`
+	HoldSHA256 []release.Digest `json:"hold_sha256"`
+	Reason     string           `json:"reason"`
 }
 
 func parseHoldLift(filename string, raw []byte) (HoldLift, error) {
@@ -404,8 +404,18 @@ func parseHoldLift(filename string, raw []byte) (HoldLift, error) {
 	if lift.Digest.Hex()+".json" != filename {
 		return HoldLift{}, fmt.Errorf("hold lift filename %q does not match digest %s", filename, lift.Digest)
 	}
-	if !lift.HoldSHA256.Valid() {
-		return HoldLift{}, fmt.Errorf("hold lift %s: invalid hold_sha256 %q", filename, lift.HoldSHA256)
+	if len(lift.HoldSHA256) == 0 {
+		return HoldLift{}, fmt.Errorf("hold lift %s: hold_sha256 must contain at least one digest", filename)
+	}
+	seen := make(map[release.Digest]bool, len(lift.HoldSHA256))
+	for _, h := range lift.HoldSHA256 {
+		if !h.Valid() {
+			return HoldLift{}, fmt.Errorf("hold lift %s: invalid hold_sha256 entry %q", filename, h)
+		}
+		if seen[h] {
+			return HoldLift{}, fmt.Errorf("hold lift %s: duplicate hold_sha256 entry %q", filename, h)
+		}
+		seen[h] = true
 	}
 	if strings.TrimSpace(lift.Reason) == "" {
 		return HoldLift{}, fmt.Errorf("hold lift %s: reason is required", filename)
@@ -787,7 +797,7 @@ func verifyHoldsBranch(holdsDir, liveHoldsDir, mainDir, stagingDirOverride, allo
 				continue
 			}
 			seenSHA[cand.holdSHA256] = true
-			if hasLift && lift.HoldSHA256 == cand.holdSHA256 {
+			if hasLift && slices.Contains(lift.HoldSHA256, cand.holdSHA256) {
 				liftedCount++
 				continue
 			}

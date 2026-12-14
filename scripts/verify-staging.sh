@@ -867,7 +867,9 @@ GOEOF
 {
   "schema": 1,
   "digest": "${LATEST_DIGEST}",
-  "hold_sha256": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "hold_sha256": [
+    "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  ],
   "reason": "lift for an older hold file"
 }
 EOF
@@ -899,7 +901,9 @@ EOF
 {
   "schema": 1,
   "digest": "${LATEST_DIGEST}",
-  "hold_sha256": "${LIVE_HOLD_SHA}",
+  "hold_sha256": [
+    "${LIVE_HOLD_SHA}"
+  ],
   "reason": "two-person lift after investigation"
 }
 EOF
@@ -926,7 +930,53 @@ EOF
     echo "ERROR: hold-lifts/ control directory must not be copied into published feed" >&2
     exit 1
   fi
-  echo "OK: matching lift on main removed hold; lift for different hold_sha256 did not"
+
+  # Two distinct holds on one digest (live=3d, branch=6d) can BOTH be lifted in one hold_sha256 list,
+  # while a third unlisted hold on the same digest is not pre-lifted.
+  SHORT_HOLD_SHA="sha256:$(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "${EPH_HOLDS_SHORT}/staging/holds/${LATEST_HEX}.json")"
+  LONG_HOLD_SHA="sha256:$(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "${EPH_HOLDS_LONG}/staging/holds/${LATEST_HEX}.json")"
+
+  EPH_REPO_MULTI_LIFT="${TMP_DIR}/repo-multi-lift"
+  cp -R "$EPH_REPO" "$EPH_REPO_MULTI_LIFT"
+  mkdir -p "${EPH_REPO_MULTI_LIFT}/hold-lifts"
+  cat > "${EPH_REPO_MULTI_LIFT}/hold-lifts/${LATEST_HEX}.json" <<EOF
+{
+  "schema": 1,
+  "digest": "${LATEST_DIGEST}",
+  "hold_sha256": [
+    "${SHORT_HOLD_SHA}",
+    "${LONG_HOLD_SHA}"
+  ],
+  "reason": "lift both holds on this digest"
+}
+EOF
+  MULTI_LIFT_OUT="${TMP_DIR}/multi-lift-out"
+  "${SCRIPT_DIR}/verify-holds.sh" \
+    --holds-dir "$EPH_HOLDS_LONG" \
+    --live-holds-dir "$LIVE_SHORT_DIR" \
+    --main-dir "$REPO_ROOT" \
+    --staging-dir "$EPH_REPO_MULTI_LIFT" \
+    --dataplane-dir "$DATAPLANE_DIR" \
+    --out-active-staging-holds "$MULTI_LIFT_OUT"
+  if find "$MULTI_LIFT_OUT" -maxdepth 1 -type f -name '*.json' | grep -q .; then
+    echo "ERROR: hold_sha256 list containing both holds must lift both" >&2
+    exit 1
+  fi
+
+  # A third hold (from EPH_HOLDS, different sha256) is NOT pre-lifted by the two-entry lift.
+  MULTI_LIFT_NEW_OUT="${TMP_DIR}/multi-lift-new-out"
+  "${SCRIPT_DIR}/verify-holds.sh" \
+    --holds-dir "$EPH_HOLDS" \
+    --live-holds-dir "$LIVE_SHORT_DIR" \
+    --main-dir "$REPO_ROOT" \
+    --staging-dir "$EPH_REPO_MULTI_LIFT" \
+    --dataplane-dir "$DATAPLANE_DIR" \
+    --out-active-staging-holds "$MULTI_LIFT_NEW_OUT"
+  if [[ ! -f "${MULTI_LIFT_NEW_OUT}/${LATEST_HEX}.json" ]]; then
+    echo "ERROR: a new hold not in hold_sha256 list must not be pre-lifted" >&2
+    exit 1
+  fi
+  echo "OK: matching lift on main removed hold(s) (single and multi-entry list); unlisted hold_sha256 not lifted"
 
   # 19. An expired live hold drops off automatically on re-sign.
   cp -R "${TMP_DIR}/out-carried-forward" "${TMP_DIR}/out-expired-live-hold"
@@ -980,20 +1030,46 @@ EOF
   # Valid lift on main passes verify_committed.go.
   (cd "$DATAPLANE_DIR" && CGO_ENABLED=0 go run "./$(basename "$VERIFY_TMP")" -repo "$EPH_REPO_MATCH_LIFT" -channel stable -min-sequence 1 >/dev/null)
 
-  # Malformed lift (unknown field) on main is rejected.
+  # Malformed lifts (unknown field, empty hold_sha256, duplicate hold_sha256) on main are rejected.
   EPH_REPO_BAD_LIFT="${TMP_DIR}/repo-bad-lift"
   cp -R "$EPH_REPO_MATCH_LIFT" "$EPH_REPO_BAD_LIFT"
   cat > "${EPH_REPO_BAD_LIFT}/hold-lifts/${LATEST_HEX}.json" <<EOF
 {
   "schema": 1,
   "digest": "${LATEST_DIGEST}",
-  "hold_sha256": "${LIVE_HOLD_SHA}",
+  "hold_sha256": ["${LIVE_HOLD_SHA}"],
   "reason": "bad lift",
   "extra": true
 }
 EOF
   if (cd "$DATAPLANE_DIR" && CGO_ENABLED=0 go run "./$(basename "$VERIFY_TMP")" -repo "$EPH_REPO_BAD_LIFT" -channel stable -min-sequence 1 >/dev/null 2>&1); then
-    echo "ERROR: verify_committed.go must reject malformed hold-lifts/ on main" >&2
+    echo "ERROR: verify_committed.go must reject malformed hold-lifts/ (unknown field) on main" >&2
+    exit 1
+  fi
+
+  cat > "${EPH_REPO_BAD_LIFT}/hold-lifts/${LATEST_HEX}.json" <<EOF
+{
+  "schema": 1,
+  "digest": "${LATEST_DIGEST}",
+  "hold_sha256": [],
+  "reason": "empty list lift"
+}
+EOF
+  if (cd "$DATAPLANE_DIR" && CGO_ENABLED=0 go run "./$(basename "$VERIFY_TMP")" -repo "$EPH_REPO_BAD_LIFT" -channel stable -min-sequence 1 >/dev/null 2>&1); then
+    echo "ERROR: verify_committed.go must reject empty hold_sha256 list in hold-lifts/ on main" >&2
+    exit 1
+  fi
+
+  cat > "${EPH_REPO_BAD_LIFT}/hold-lifts/${LATEST_HEX}.json" <<EOF
+{
+  "schema": 1,
+  "digest": "${LATEST_DIGEST}",
+  "hold_sha256": ["${LIVE_HOLD_SHA}", "${LIVE_HOLD_SHA}"],
+  "reason": "duplicate list lift"
+}
+EOF
+  if (cd "$DATAPLANE_DIR" && CGO_ENABLED=0 go run "./$(basename "$VERIFY_TMP")" -repo "$EPH_REPO_BAD_LIFT" -channel stable -min-sequence 1 >/dev/null 2>&1); then
+    echo "ERROR: verify_committed.go must reject duplicate hold_sha256 entries in hold-lifts/ on main" >&2
     exit 1
   fi
   rm -rf "$VERIFY_TMP"

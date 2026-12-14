@@ -45,13 +45,14 @@ A hold stops a release during its soak. **A hold can only delay**: it cannot
 ship code, approve a release, alter `root`, `targets`, or `revocations.json`, or
 bypass anti-rollback and revocation checks.
 
-Because signing commits on `main` require a second release signer's review,
-holds publish from a dedicated orphan `holds` branch so any one signer can land
-a hold immediately without waiting for the other signer:
+Because pull requests on `main` normally require a code-owner review, holds
+publish from a dedicated orphan `holds` branch so either signer can land a hold
+immediately without opening a pull request or waiting for the other signer:
 
-- **Who can push:** a branch ruleset on `holds` restricts pushes to release
-  signers, requires signed commits, blocks force-pushes and deletion, and has
-  no bypass actors and no second-reviewer requirement.
+- **Who can push:** relies on a branch ruleset on `holds` (configured outside
+  the repository) that restricts pushes to the two release signers, requires
+  signed commits, and blocks force-pushes and deletion, with no pull-request
+  or second-reviewer requirement.
 - **What may live on `holds`:** only `<env>/holds/<sha256>.json` files and an
   unmodified copy of `.github/workflows/holds-publish.yml`. On pushes to
   `holds`, any file outside `<env>/holds/` (such as `targets`, `root`,
@@ -64,25 +65,37 @@ a hold immediately without waiting for the other signer:
   manifest digest, valid signature from a current `root` or `targets` key
   (threshold 1), unexpired, duration `expires - issued_at <= 7 days`, and
   `issued_at <= now + 5m` clock skew.
+- **Invalid live holds are deliberately skipped:** if an existing hold fetched
+  from the live feed fails validation (for example, after a root key rotation
+  or file corruption), it is skipped with an `::error::` annotation even on
+  `workflow_run`, rather than failing the run. An invalid live hold is not a
+  valid hold under the carry-forward rule, and failing on it would let a key
+  rotation wedge publishing.
 - **How it publishes without weakening `main`:** pushing to `holds` runs
   `.github/workflows/holds-publish.yml` with `permissions: {}` and no secrets,
   which triggers `.github/workflows/resign-staging.yml` on `main` via
   `workflow_run`. Because `resign-staging.yml` always executes from `main`, the
-  `staging-signing` and `github-pages` environments stay strictly `main`-only.
+  `staging-signing` and `github-pages` environments stay restricted to `main`.
   `resign-staging.yml` requires `refs/heads/holds` to exist (failing closed if
-  missing) and verifies live `refs/heads/main` and `refs/heads/holds` have not
-  moved before signing.
-- **Published hold rule (carry-forward, extension, and two-person lift):**
+  missing), verifies live `refs/heads/main` and `refs/heads/holds` have not
+  moved before signing and again before deploying, refuses to deploy if the
+  live `timestamp.json` version is already greater than or equal to the
+  artifact's version, and fails the run if the deployed timestamp version does
+  not propagate.
+- **Published hold rule (carry-forward, extension, and lift on `main`):**
   `published holds = (valid live holds ∪ valid holds on holds) − lifted`.
   - **Deleting a file on `holds` does not lift a live hold:** any active,
     valid hold already on the live feed is carried forward until it expires or
-    is lifted on `main`, so no single signer can cancel another signer's hold.
+    is lifted on `main`, so deleting a file on `holds` cannot cancel a hold.
   - **Extending / renewing a hold:** when two valid unlifted holds exist for
     the same manifest digest, the one with the later `expires` wins. Any single
     `root` or `targets` key may publish a fresh hold of up to 7 days at any
     time, extending a hold but never shortening or removing it.
   - **No committed holds on `main`:** `staging/holds/` must not be committed on
     `main` (`verify-staging` rejects it).
+- **Known limitation:** a hold only carries forward from the live feed for
+  digests the re-sign job probes (known targets, `holds/`, and `hold-lifts/`),
+  until the holds index covered by `snapshot` exists.
 
 To publish (or extend) a staging hold as a single signer (starting from an
 up-to-date `main` checkout so `allodium-release hold` can read
@@ -103,28 +116,34 @@ git commit -S -m "hold(staging): hold <version>"
 git push origin holds
 ```
 
-### Lifting a hold early (two-person review on `main`)
+### Lifting a hold early (via `main`)
 
 Deleting a hold file on the `holds` branch does **not** remove an active hold
 from the live feed. Otherwise a hold lasts until its `expires` timestamp (at
 most 7 days), when it drops off automatically.
 
-To lift an active hold before it expires, merge a two-person reviewed pull
-request to `main` that adds `staging/hold-lifts/<manifest-sha256>.json` naming
-the exact SHA-256 of the hold file bytes being lifted:
+To lift one or more active holds on a manifest digest before they expire, merge
+a pull request to `main` that adds `staging/hold-lifts/<manifest-sha256>.json`
+listing the exact SHA-256 of each hold file's bytes being lifted:
 
 ```json
 {
   "schema": 1,
   "digest": "sha256:<manifest-sha256>",
-  "hold_sha256": "sha256:<sha256-of-the-hold-file-bytes>",
+  "hold_sha256": [
+    "sha256:<sha256-of-the-hold-file-bytes>"
+  ],
   "reason": "<why the hold is being lifted early>"
 }
 ```
 
-The lift file needs no cryptographic signature because two-person branch
-protection on `main` is the authority. Binding the lift to `hold_sha256`
-ensures a subsequent new hold on the same manifest digest is never pre-lifted.
+The lift file needs no cryptographic signature because merging to `main` is the
+authority. Under `main`'s branch protection, a lift normally gets the other
+signer's review, though an admin can merge it alone (see
+[Branch protection and signing reviews](#branch-protection-and-signing-reviews)).
+Binding the lift to exact `hold_sha256` entries allows lifting multiple holds
+on one digest while ensuring any subsequent new hold on the same manifest
+digest is never pre-lifted.
 
 ## Expiry windows
 
@@ -201,13 +220,19 @@ Data-plane `NetworkPolicy` rules match CIDRs only (`updater_feed_cidrs` in
 
 ## Branch protection and signing reviews
 
-`main` is protected against direct pushes and force pushes, requires the
-`Verify staging metadata` PR status check, and requires review from
-[`.github/CODEOWNERS`](.github/CODEOWNERS) with `enforce_admins: true` so no
-single actor can bypass review once the second signer is added. That two-person
-rule on `main` is unchanged.
+The lift path on `main` and the restriction of `staging-signing` and
+`github-pages` to `main` rely on branch protections for `main` and `holds`,
+configured in GitHub repository settings outside this repository:
 
-The `holds` branch has a separate ruleset that allows any single release signer
-to push signed commits directly (while blocking force-pushes, deletion, and
-unprivileged pushers), because a hold can only delay and the publish workflow
-refuses anything outside `<env>/holds/<sha256>.json`.
+- **`main`:** requires the `Verify staging metadata` PR status check and one
+  approving review from a code owner in [`.github/CODEOWNERS`](.github/CODEOWNERS)
+  (either release signer); repository admins may bypass review. A hold lift on
+  `main` therefore normally gets the other signer's review, but an admin can
+  merge it alone. **That admin bypass weakens only the hold brake, not the
+  release lock:** publishing a release still requires 2-of-3 offline
+  hardware-key signatures on `targets` (and `root` / `revocations.json`), and
+  no GitHub setting can grant that.
+- **`holds`:** an orphan branch containing only
+  `.github/workflows/holds-publish.yml` (plus active `<env>/holds/<sha256>.json`
+  files). Only the two release signers may push; signed commits are required,
+  and force-push and deletion are blocked.
