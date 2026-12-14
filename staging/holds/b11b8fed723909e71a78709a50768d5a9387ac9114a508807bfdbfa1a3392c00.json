@@ -1,0 +1,15 @@
+{
+  "signed": {
+    "schema": 1,
+    "digest": "sha256:b11b8fed723909e71a78709a50768d5a9387ac9114a508807bfdbfa1a3392c00",
+    "reason": "live test of the single-signer hold path; lifted on main right after",
+    "issued_at": "2026-12-14T16:16:28Z",
+    "expires": "2026-12-15T16:16:28Z"
+  },
+  "signatures": [
+    {
+      "keyid": "ec417e7204342a6663e0b728b31c3baaf4bd122d27047586c2d050518afadf78",
+      "sig": "3044022011ba2237ffb100182c64b4eec414596d3e6d6058217ffffc834f9ce823e21fed02200e83104d792b2e4defa0c9a81e0ddef5a5790b96b7d90c0db03101044f4c8ed5"
+    }
+  ]
+}
