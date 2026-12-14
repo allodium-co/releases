@@ -2,7 +2,8 @@
 set -euo pipefail
 
 # Assemble the GitHub Pages staging feed artifact by combining committed
-# root/targets/revocations/holds/manifests with freshly signed snapshot and
+# root/targets/revocations/manifests from main with verified active holds
+# ((live holds U holds branch) - main lifts) and freshly signed snapshot and
 # timestamp metadata. Never creates git commits.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -12,6 +13,7 @@ STAGING_DIR="${REPO_ROOT}/staging"
 MAIN_DIR="${REPO_ROOT}"
 HOLDS_DIR=""
 ALLOWED_TRIGGER_WORKFLOW=".github/workflows/holds-publish.yml"
+SKIP_INVALID_HOLDS=0
 OUT_DIR=""
 DATAPLANE_DIR=""
 ONLINE_KEY=""
@@ -28,10 +30,11 @@ usage() {
 usage: resign-staging.sh --out-dir <dir> --dataplane-dir <dir> --online-key <pem> [options]
   --staging-dir <dir>               source staging TUF directory (default: <repo>/staging)
   --main-dir <dir>                  main repository directory for hold validation (default: <repo>)
-  --holds-dir <dir>                 optional holds branch directory to validate and overlay
+  --holds-dir <dir>                 optional holds branch directory to validate and union with live holds
   --allowed-trigger-workflow <rel>  trigger workflow path allowed in --holds-dir if matching main
                                     (default: .github/workflows/holds-publish.yml; empty disallows)
-  --live-feed-url <url>             live Pages feed URL to preserve monotonic versions (empty disables fetch)
+  --skip-invalid-holds              skip invalid entries in --holds-dir with ::error:: annotations
+  --live-feed-url <url>             live Pages feed URL to preserve monotonic versions and live holds (empty disables fetch)
   --snapshot-expires-days <n>       snapshot expiry in days (default: 30)
   --timestamp-expires-days <n>      timestamp expiry in days (default: 7)
   --min-freshness-hours <n>         online freshness assertion threshold in hours (default: 72)
@@ -49,6 +52,7 @@ while [[ $# -gt 0 ]]; do
     --main-dir) MAIN_DIR="$2"; shift 2 ;;
     --holds-dir) HOLDS_DIR="$2"; shift 2 ;;
     --allowed-trigger-workflow) ALLOWED_TRIGGER_WORKFLOW="$2"; shift 2 ;;
+    --skip-invalid-holds) SKIP_INVALID_HOLDS=1; shift 1 ;;
     --out-dir) OUT_DIR="$2"; shift 2 ;;
     --dataplane-dir) DATAPLANE_DIR="$2"; shift 2 ;;
     --online-key) ONLINE_KEY="$2"; shift 2 ;;
@@ -83,17 +87,148 @@ cleanup() {
 }
 trap cleanup EXIT
 
-ACTIVE_HOLDS_DIR=""
-if [[ -n "$HOLDS_DIR" ]]; then
-  ACTIVE_HOLDS_DIR="${WORK_TMP}/active-staging-holds"
-  echo "==> Validating holds branch directory ${HOLDS_DIR} against main staging root"
-  "${SCRIPT_DIR}/verify-holds.sh" \
-    --holds-dir "$HOLDS_DIR" \
-    --main-dir "$MAIN_DIR" \
-    --staging-dir "$STAGING_DIR" \
-    --dataplane-dir "$DATAPLANE_DIR" \
-    --allowed-trigger-workflow "$ALLOWED_TRIGGER_WORKFLOW" \
+LIVE_HOLDS_DIR="${WORK_TMP}/live-holds"
+mkdir -p "$LIVE_HOLDS_DIR"
+
+OLD_SNAP_VER=""
+PREV_PREV_VER=""
+HAS_LIVE_FEED=0
+HAS_PREV_PREV_SNAP=0
+CACHE_BUST="$(date -u +%s)-$$"
+
+if [[ -n "$LIVE_FEED_URL" ]]; then
+  echo "==> Checking live feed ${LIVE_FEED_URL}/metadata/timestamp.json for monotonic version seeding (cache-busted)"
+  HTTP_CODE="$(curl -sSL \
+    -H 'Cache-Control: no-cache' \
+    -H 'Pragma: no-cache' \
+    -o "${WORK_TMP}/live-timestamp.json" \
+    -w '%{http_code}' \
+    --max-time 20 \
+    "${LIVE_FEED_URL}/metadata/timestamp.json?_cb=${CACHE_BUST}")"
+  if [[ "$HTTP_CODE" == "200" ]]; then
+    HAS_LIVE_FEED=1
+    LIVE_TS_VER="$(jq -r '.signed.version // empty' "${WORK_TMP}/live-timestamp.json")"
+    OLD_SNAP_VER="$(jq -r '.signed.meta["snapshot.json"].version // empty' "${WORK_TMP}/live-timestamp.json")"
+    if [[ -z "$LIVE_TS_VER" || -z "$OLD_SNAP_VER" || ! "$OLD_SNAP_VER" =~ ^[0-9]+$ ]]; then
+      echo "ERROR: live timestamp.json is malformed" >&2
+      exit 1
+    fi
+    echo "    Found live timestamp v${LIVE_TS_VER}, snapshot v${OLD_SNAP_VER}"
+    curl -fsSL --max-time 20 \
+      -H 'Cache-Control: no-cache' \
+      -H 'Pragma: no-cache' \
+      -o "${WORK_TMP}/live-snapshot.json" \
+      "${LIVE_FEED_URL}/metadata/${OLD_SNAP_VER}.snapshot.json?_cb=${CACHE_BUST}"
+
+    # Also retain one earlier snapshot (N-2) when available so clients reading a
+    # briefly CDN-cached timestamp.json do not hit a transient 404 on snapshot.
+    if (( OLD_SNAP_VER > 1 )); then
+      PREV_PREV_VER=$((OLD_SNAP_VER - 1))
+      PREV_PREV_CODE="$(curl -sSL --max-time 20 \
+        -H 'Cache-Control: no-cache' \
+        -H 'Pragma: no-cache' \
+        -o "${WORK_TMP}/prev-prev-snapshot.json" \
+        -w '%{http_code}' \
+        "${LIVE_FEED_URL}/metadata/${PREV_PREV_VER}.snapshot.json?_cb=${CACHE_BUST}" || true)"
+      if [[ "$PREV_PREV_CODE" == "200" ]]; then
+        HAS_PREV_PREV_SNAP=1
+      fi
+    fi
+
+    # Probe live holds for every known target digest (and any digest referenced
+    # by holds/hold-lifts) so active unlifted live holds are carried forward even
+    # if deleted from the holds branch.
+    CANDIDATE_HEXES="$(python3 - "$STAGING_DIR" "${HOLDS_DIR:-}" <<'PY'
+import glob, json, os, re, sys
+
+staging_dir, holds_dir = sys.argv[1], sys.argv[2]
+hex_re = re.compile(r'^[0-9a-f]{64}$')
+digests = set()
+
+for path in glob.glob(os.path.join(staging_dir, "metadata", "*.targets.json")):
+    try:
+        doc = json.load(open(path, "r", encoding="utf-8"))
+        targets = doc.get("signed", {}).get("targets", {}) or {}
+        for info in targets.values():
+            h = (info or {}).get("hashes", {}).get("sha256", "")
+            if isinstance(h, str) and hex_re.match(h):
+                digests.add(h)
+    except Exception:
+        pass
+
+for d in (
+    os.path.join(staging_dir, "hold-lifts"),
+    os.path.join(holds_dir, "staging", "holds") if holds_dir else "",
+):
+    if d and os.path.isdir(d):
+        for name in os.listdir(d):
+            if name.endswith(".json"):
+                stem = name[:-5]
+                if hex_re.match(stem):
+                    digests.add(stem)
+
+for h in sorted(digests):
+    print(h)
+PY
+)"
+    LIVE_HOLD_FETCHED=0
+    while IFS= read -r hex; do
+      [[ -z "$hex" ]] && continue
+      HOLD_CODE="$(curl -sSL --max-time 20 \
+        -H 'Cache-Control: no-cache' \
+        -H 'Pragma: no-cache' \
+        -o "${WORK_TMP}/live-hold-probe.json" \
+        -w '%{http_code}' \
+        "${LIVE_FEED_URL}/holds/${hex}.json?_cb=${CACHE_BUST}")"
+      if [[ "$HOLD_CODE" == "200" ]]; then
+        mv "${WORK_TMP}/live-hold-probe.json" "${LIVE_HOLDS_DIR}/${hex}.json"
+        LIVE_HOLD_FETCHED=$((LIVE_HOLD_FETCHED + 1))
+      elif [[ "$HOLD_CODE" == "404" ]]; then
+        rm -f "${WORK_TMP}/live-hold-probe.json"
+      else
+        echo "ERROR: failed to fetch live hold holds/${hex}.json (HTTP ${HOLD_CODE}); refusing to drop potential live hold" >&2
+        exit 1
+      fi
+    done <<< "$CANDIDATE_HEXES"
+    echo "    Fetched ${LIVE_HOLD_FETCHED} live hold file(s) from ${LIVE_FEED_URL}/holds/"
+  elif [[ "$HTTP_CODE" == "404" && "$ALLOW_INITIAL_404" == "1" ]]; then
+    echo "    Live feed returned HTTP 404 with --allow-initial-404; starting snapshot/timestamp at v1"
+  elif [[ "$HTTP_CODE" == "404" ]]; then
+    echo "ERROR: live feed returned HTTP 404 and --require-existing-live is set (refusing to reset TUF version to v1)." >&2
+    echo "       For the one-time initial bootstrap only, run with --allow-initial-404 (or workflow_dispatch initial_publish=true)." >&2
+    exit 1
+  else
+    echo "ERROR: failed to fetch live timestamp.json (HTTP ${HTTP_CODE}); refusing to reset version counter" >&2
+    exit 1
+  fi
+fi
+
+ACTIVE_HOLDS_DIR="${WORK_TMP}/active-staging-holds"
+mkdir -p "$ACTIVE_HOLDS_DIR"
+EFFECTIVE_HOLDS_DIR="$HOLDS_DIR"
+EFFECTIVE_TRIGGER_WORKFLOW="$ALLOWED_TRIGGER_WORKFLOW"
+if [[ -z "$EFFECTIVE_HOLDS_DIR" ]]; then
+  EFFECTIVE_HOLDS_DIR="${WORK_TMP}/empty-holds"
+  mkdir -p "$EFFECTIVE_HOLDS_DIR"
+  EFFECTIVE_TRIGGER_WORKFLOW=""
+fi
+
+LIVE_HOLD_COUNT="$(find "$LIVE_HOLDS_DIR" -maxdepth 1 -type f -name '*.json' | wc -l | tr -d ' ')"
+if [[ -n "$HOLDS_DIR" || "$LIVE_HOLD_COUNT" -gt 0 ]]; then
+  echo "==> Validating and merging holds ((live U holds branch) - main lifts)"
+  VERIFY_HOLDS_ARGS=(
+    --holds-dir "$EFFECTIVE_HOLDS_DIR"
+    --live-holds-dir "$LIVE_HOLDS_DIR"
+    --main-dir "$MAIN_DIR"
+    --staging-dir "$STAGING_DIR"
+    --dataplane-dir "$DATAPLANE_DIR"
+    --allowed-trigger-workflow "$EFFECTIVE_TRIGGER_WORKFLOW"
     --out-active-staging-holds "$ACTIVE_HOLDS_DIR"
+  )
+  if [[ "$SKIP_INVALID_HOLDS" == "1" ]]; then
+    VERIFY_HOLDS_ARGS+=(--skip-invalid)
+  fi
+  "${SCRIPT_DIR}/verify-holds.sh" "${VERIFY_HOLDS_ARGS[@]}"
 fi
 
 CLI_BIN="${WORK_TMP}/allodium-release"
@@ -113,7 +248,7 @@ cp -R "${STAGING_DIR}/." "${OUT_DIR}/staging/"
 rm -f "${OUT_DIR}/staging/metadata/timestamp.json" \
       "${OUT_DIR}/staging/metadata/snapshot.json" \
       "${OUT_DIR}/staging/metadata/"*.snapshot.json
-rm -rf "${OUT_DIR}/staging/holds"
+rm -rf "${OUT_DIR}/staging/holds" "${OUT_DIR}/staging/hold-lifts"
 
 # Disable Jekyll so GitHub Pages serves static JSON and hashed filenames verbatim.
 touch "${OUT_DIR}/.nojekyll"
@@ -133,78 +268,29 @@ cat > "${OUT_DIR}/index.html" <<'EOF'
 EOF
 
 PREV_FEED_DIR=""
-OLD_SNAP_VER=""
-CACHE_BUST="$(date -u +%s)-$$"
+if [[ "$HAS_LIVE_FEED" == "1" ]]; then
+  cp "${WORK_TMP}/live-timestamp.json" "${OUT_DIR}/staging/metadata/timestamp.json"
+  cp "${WORK_TMP}/live-snapshot.json" "${OUT_DIR}/staging/metadata/${OLD_SNAP_VER}.snapshot.json"
+  if [[ "$HAS_PREV_PREV_SNAP" == "1" ]]; then
+    cp "${WORK_TMP}/prev-prev-snapshot.json" "${OUT_DIR}/staging/metadata/${PREV_PREV_VER}.snapshot.json"
+  fi
 
-if [[ -n "$LIVE_FEED_URL" ]]; then
-  echo "==> Checking live feed ${LIVE_FEED_URL}/metadata/timestamp.json for monotonic version seeding (cache-busted)"
-  HTTP_CODE="$(curl -sSL \
-    -H 'Cache-Control: no-cache' \
-    -H 'Pragma: no-cache' \
-    -o "${WORK_TMP}/live-timestamp.json" \
-    -w '%{http_code}' \
-    --max-time 20 \
-    "${LIVE_FEED_URL}/metadata/timestamp.json?_cb=${CACHE_BUST}")"
-  if [[ "$HTTP_CODE" == "200" ]]; then
-    LIVE_TS_VER="$(jq -r '.signed.version // empty' "${WORK_TMP}/live-timestamp.json")"
-    OLD_SNAP_VER="$(jq -r '.signed.meta["snapshot.json"].version // empty' "${WORK_TMP}/live-timestamp.json")"
-    if [[ -z "$LIVE_TS_VER" || -z "$OLD_SNAP_VER" || ! "$OLD_SNAP_VER" =~ ^[0-9]+$ ]]; then
-      echo "ERROR: live timestamp.json is malformed" >&2
-      exit 1
-    fi
-    echo "    Found live timestamp v${LIVE_TS_VER}, snapshot v${OLD_SNAP_VER}"
-    curl -fsSL --max-time 20 \
-      -H 'Cache-Control: no-cache' \
-      -H 'Pragma: no-cache' \
-      -o "${WORK_TMP}/live-snapshot.json" \
-      "${LIVE_FEED_URL}/metadata/${OLD_SNAP_VER}.snapshot.json?_cb=${CACHE_BUST}"
-
-    cp "${WORK_TMP}/live-timestamp.json" "${OUT_DIR}/staging/metadata/timestamp.json"
-    cp "${WORK_TMP}/live-snapshot.json" "${OUT_DIR}/staging/metadata/${OLD_SNAP_VER}.snapshot.json"
-
-    # Also retain one earlier snapshot (N-2) when available so clients reading a
-    # briefly CDN-cached timestamp.json do not hit a transient 404 on snapshot.
-    if (( OLD_SNAP_VER > 1 )); then
-      PREV_PREV_VER=$((OLD_SNAP_VER - 1))
-      PREV_PREV_CODE="$(curl -sSL --max-time 20 \
-        -H 'Cache-Control: no-cache' \
-        -H 'Pragma: no-cache' \
-        -o "${WORK_TMP}/prev-prev-snapshot.json" \
-        -w '%{http_code}' \
-        "${LIVE_FEED_URL}/metadata/${PREV_PREV_VER}.snapshot.json?_cb=${CACHE_BUST}" || true)"
-      if [[ "$PREV_PREV_CODE" == "200" ]]; then
-        cp "${WORK_TMP}/prev-prev-snapshot.json" "${OUT_DIR}/staging/metadata/${PREV_PREV_VER}.snapshot.json"
-      fi
-    fi
-
-    # Snapshot the currently live feed into PREV_FEED_DIR if its snapshot references
-    # a targets version present in our committed staging tree, so we can prove
-    # stateful upgrade (or expired-feed recovery) compatibility with releasetrust.Verify.
-    LIVE_TARGETS_VER="$(jq -r '.signed.meta["targets.json"].version // empty' "${WORK_TMP}/live-snapshot.json")"
-    if [[ -n "$LIVE_TARGETS_VER" && -f "${OUT_DIR}/staging/metadata/${LIVE_TARGETS_VER}.targets.json" ]]; then
-      PREV_FEED_DIR="${WORK_TMP}/prev-feed"
-      mkdir -p "$PREV_FEED_DIR"
-      cp -R "${OUT_DIR}/staging/." "${PREV_FEED_DIR}/"
-    fi
-  elif [[ "$HTTP_CODE" == "404" && "$ALLOW_INITIAL_404" == "1" ]]; then
-    echo "    Live feed returned HTTP 404 with --allow-initial-404; starting snapshot/timestamp at v1"
-  elif [[ "$HTTP_CODE" == "404" ]]; then
-    echo "ERROR: live feed returned HTTP 404 and --require-existing-live is set (refusing to reset TUF version to v1)." >&2
-    echo "       For the one-time initial bootstrap only, run with --allow-initial-404 (or workflow_dispatch initial_publish=true)." >&2
-    exit 1
-  else
-    echo "ERROR: failed to fetch live timestamp.json (HTTP ${HTTP_CODE}); refusing to reset version counter" >&2
-    exit 1
+  # Snapshot the currently live feed into PREV_FEED_DIR if its snapshot references
+  # a targets version present in our committed staging tree, so we can prove
+  # stateful upgrade (or expired-feed recovery) compatibility with releasetrust.Verify.
+  LIVE_TARGETS_VER="$(jq -r '.signed.meta["targets.json"].version // empty' "${WORK_TMP}/live-snapshot.json")"
+  if [[ -n "$LIVE_TARGETS_VER" && -f "${OUT_DIR}/staging/metadata/${LIVE_TARGETS_VER}.targets.json" ]]; then
+    PREV_FEED_DIR="${WORK_TMP}/prev-feed"
+    mkdir -p "$PREV_FEED_DIR"
+    cp -R "${OUT_DIR}/staging/." "${PREV_FEED_DIR}/"
   fi
 fi
 
-if [[ -n "$ACTIVE_HOLDS_DIR" ]]; then
-  ACTIVE_HOLD_COUNT="$(find "$ACTIVE_HOLDS_DIR" -maxdepth 1 -type f -name '*.json' | wc -l | tr -d ' ')"
-  if (( ACTIVE_HOLD_COUNT > 0 )); then
-    mkdir -p "${OUT_DIR}/staging/holds"
-    cp "${ACTIVE_HOLDS_DIR}/"*.json "${OUT_DIR}/staging/holds/"
-    echo "==> Overlaid ${ACTIVE_HOLD_COUNT} verified active staging hold(s) from holds branch"
-  fi
+ACTIVE_HOLD_COUNT="$(find "$ACTIVE_HOLDS_DIR" -maxdepth 1 -type f -name '*.json' | wc -l | tr -d ' ')"
+if (( ACTIVE_HOLD_COUNT > 0 )); then
+  mkdir -p "${OUT_DIR}/staging/holds"
+  cp "${ACTIVE_HOLDS_DIR}/"*.json "${OUT_DIR}/staging/holds/"
+  echo "==> Published ${ACTIVE_HOLD_COUNT} verified active staging hold(s)"
 fi
 
 echo "==> Signing snapshot (${SNAPSHOT_EXPIRES_DAYS}d) and timestamp (${TIMESTAMP_EXPIRES_DAYS}d)"

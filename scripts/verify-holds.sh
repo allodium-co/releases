@@ -12,20 +12,24 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 HOLDS_DIR=""
+LIVE_HOLDS_DIR=""
 MAIN_DIR="${REPO_ROOT}"
 STAGING_DIR=""
 DATAPLANE_DIR=""
 ALLOWED_TRIGGER_WORKFLOW=".github/workflows/holds-publish.yml"
 OUT_ACTIVE_STAGING_HOLDS=""
+SKIP_INVALID=0
 
 usage() {
   cat <<'EOF' >&2
 usage: verify-holds.sh --holds-dir <dir> --dataplane-dir <dir> [options]
+  --live-holds-dir <dir>            optional directory of live published staging holds (<sha256>.json)
   --main-dir <dir>                  main repository directory (default: <repo>)
   --staging-dir <dir>               optional staging TUF directory override (default: <main-dir>/staging)
   --allowed-trigger-workflow <rel>  trigger workflow path allowed if byte-identical to main
                                     (default: .github/workflows/holds-publish.yml; empty disallows)
   --out-active-staging-holds <dir>  optional directory to write verified active staging holds
+  --skip-invalid                    skip invalid entries with ::error:: annotations instead of failing
 EOF
   exit 2
 }
@@ -33,11 +37,13 @@ EOF
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --holds-dir) HOLDS_DIR="$2"; shift 2 ;;
+    --live-holds-dir) LIVE_HOLDS_DIR="$2"; shift 2 ;;
     --main-dir) MAIN_DIR="$2"; shift 2 ;;
     --staging-dir) STAGING_DIR="$2"; shift 2 ;;
     --dataplane-dir) DATAPLANE_DIR="$2"; shift 2 ;;
     --allowed-trigger-workflow) ALLOWED_TRIGGER_WORKFLOW="$2"; shift 2 ;;
     --out-active-staging-holds) OUT_ACTIVE_STAGING_HOLDS="$2"; shift 2 ;;
+    --skip-invalid) SKIP_INVALID=1; shift 1 ;;
     -h|--help) usage ;;
     *) echo "unknown argument: $1" >&2; usage ;;
   esac
@@ -50,6 +56,9 @@ fi
 HOLDS_DIR="$(cd "$HOLDS_DIR" && pwd)"
 MAIN_DIR="$(cd "$MAIN_DIR" && pwd)"
 DATAPLANE_DIR="$(cd "$DATAPLANE_DIR" && pwd)"
+if [[ -n "$LIVE_HOLDS_DIR" ]]; then
+  LIVE_HOLDS_DIR="$(cd "$LIVE_HOLDS_DIR" && pwd)"
+fi
 if [[ -n "$STAGING_DIR" ]]; then
   STAGING_DIR="$(cd "$STAGING_DIR" && pwd)"
 fi
@@ -72,11 +81,17 @@ ARGS=(
   -main-dir "$MAIN_DIR"
   -allowed-trigger-workflow "$ALLOWED_TRIGGER_WORKFLOW"
 )
+if [[ -n "$LIVE_HOLDS_DIR" ]]; then
+  ARGS+=(-live-holds-dir "$LIVE_HOLDS_DIR")
+fi
 if [[ -n "$STAGING_DIR" ]]; then
   ARGS+=(-staging-dir "$STAGING_DIR")
 fi
 if [[ -n "$OUT_ACTIVE_STAGING_HOLDS" ]]; then
   ARGS+=(-out-active-staging-holds "$OUT_ACTIVE_STAGING_HOLDS")
+fi
+if [[ "$SKIP_INVALID" == "1" ]]; then
+  ARGS+=(-skip-invalid)
 fi
 
 (

@@ -36,6 +36,11 @@ if [[ -e "${REPO_ROOT}/.claude" || -e "${REPO_ROOT}/CLAUDE.md" ]]; then
   exit 1
 fi
 
+if [[ -e "${REPO_ROOT}/staging/holds" || -L "${REPO_ROOT}/staging/holds" ]]; then
+  echo "ERROR: staging/holds/ must not be committed on main; publish holds via the holds branch" >&2
+  exit 1
+fi
+
 if find "${REPO_ROOT}/staging/metadata" -maxdepth 1 \( -name 'timestamp.json' -o -name 'snapshot.json' -o -name '*.snapshot.json' \) | grep -q .; then
   echo "ERROR: online metadata (timestamp.json / snapshot.json) must not be committed in staging/metadata/" >&2
   exit 1
@@ -121,6 +126,7 @@ if [[ "$RUN_EPHEMERAL_E2E" == "1" ]]; then
     --sign-key "file:${KEYS_DIR}/r2.pem" >/dev/null
 
   cp -R "${REPO_ROOT}/staging/charts" "${EPH_REPO}/charts"
+  rm -rf "${EPH_REPO}/holds"
 
   "$CLI_BIN" add-release \
     --repo "$EPH_REPO" \
@@ -144,6 +150,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
+	"fmt"
 	"os"
 	"time"
 
@@ -207,8 +214,9 @@ func main() {
 		if err := os.WriteFile(os.Args[2], out, 0o600); err != nil {
 			panic(err)
 		}
-	case "sign-raw-hold", "sign-expired-hold":
-		// Args: <out-path> <digest> <reason> <key-pem>
+	case "sign-raw-hold", "sign-expired-hold", "sign-custom-hold":
+		// sign-raw-hold / sign-expired-hold: <out-path> <digest> <reason> <key-pem>
+		// sign-custom-hold: <out-path> <digest> <reason> <key-pem> <issued-offset-sec> <duration-sec>
 		s := loadSigner(os.Args[5])
 		pub, err := s.PublicKey()
 		if err != nil {
@@ -228,6 +236,16 @@ func main() {
 		if mode == "sign-expired-hold" {
 			issuedAt = now.Add(-8 * 24 * time.Hour)
 			expiresAt = now.Add(-24 * time.Hour)
+		} else if mode == "sign-custom-hold" {
+			var issuedOffsetSec, durSec int64
+			if _, err := fmt.Sscanf(os.Args[6], "%d", &issuedOffsetSec); err != nil {
+				panic(err)
+			}
+			if _, err := fmt.Sscanf(os.Args[7], "%d", &durSec); err != nil {
+				panic(err)
+			}
+			issuedAt = now.Add(time.Duration(issuedOffsetSec) * time.Second)
+			expiresAt = issuedAt.Add(time.Duration(durSec) * time.Second)
 		}
 		signed := map[string]any{
 			"schema":    1,
@@ -608,8 +626,8 @@ GOEOF
   done
   echo "OK: holds branch refused targets, root, revocations.json, modified workflow, symlink, and uninitialized production/holds"
 
-  # 13. Expired holds: unknown-key expired hold MUST be refused; valid-key expired hold
-  #     MUST pass validation without being copied into active staging holds.
+  # 13. Expired holds MUST never block publishing, whatever their signature,
+  #     and MUST not be copied into active staging holds.
   EPH_HOLDS_EXP_UNKNOWN="${TMP_DIR}/holds-expired-unknown"
   mkdir -p "${EPH_HOLDS_EXP_UNKNOWN}/.github/workflows" "${EPH_HOLDS_EXP_UNKNOWN}/staging/holds"
   cp "${REPO_ROOT}/.github/workflows/holds-publish.yml" "${EPH_HOLDS_EXP_UNKNOWN}/.github/workflows/holds-publish.yml"
@@ -622,12 +640,15 @@ GOEOF
       "expired unauthorized hold" \
       "${KEYS_DIR}/unknown.pem"
   )
-  if "${SCRIPT_DIR}/verify-holds.sh" \
+  EXP_UNK_OUT="${TMP_DIR}/expired-unknown-out"
+  "${SCRIPT_DIR}/verify-holds.sh" \
     --holds-dir "$EPH_HOLDS_EXP_UNKNOWN" \
     --main-dir "$REPO_ROOT" \
     --staging-dir "$EPH_REPO" \
-    --dataplane-dir "$DATAPLANE_DIR" >/dev/null 2>&1; then
-    echo "ERROR: expired hold signed by unknown key must be refused" >&2
+    --dataplane-dir "$DATAPLANE_DIR" \
+    --out-active-staging-holds "$EXP_UNK_OUT"
+  if find "$EXP_UNK_OUT" -maxdepth 1 -type f -name '*.json' | grep -q .; then
+    echo "ERROR: expired unknown-key hold must not be copied into active staging holds" >&2
     exit 1
   fi
 
@@ -654,5 +675,328 @@ GOEOF
     echo "ERROR: expired valid hold must not be copied into active staging holds" >&2
     exit 1
   fi
-  echo "OK: expired unknown-key hold refused; expired valid-key hold verified without publishing"
+  echo "OK: expired holds (valid or unknown signature) skipped without blocking publishing"
+
+  # 14. --skip-invalid mode (cron/push/manual) skips invalid entries with ::error::
+  #     while still publishing valid holds; strict mode (workflow_run) fails hard.
+  EPH_HOLDS_MIXED="${TMP_DIR}/holds-mixed"
+  cp -R "$EPH_HOLDS" "$EPH_HOLDS_MIXED"
+  mkdir -p "${EPH_HOLDS_MIXED}/staging/metadata"
+  cp "${EPH_REPO}/metadata/3.targets.json" "${EPH_HOLDS_MIXED}/staging/metadata/3.targets.json"
+  (
+    cd "$DATAPLANE_DIR"
+    go run "${TMP_DIR}/sign_targets.go" \
+      sign-raw-hold \
+      "${EPH_HOLDS_MIXED}/staging/holds/1111111111111111111111111111111111111111111111111111111111111111.json" \
+      "sha256:1111111111111111111111111111111111111111111111111111111111111111" \
+      "bad unknown hold alongside valid hold" \
+      "${KEYS_DIR}/unknown.pem"
+  )
+  if "${SCRIPT_DIR}/verify-holds.sh" \
+    --holds-dir "$EPH_HOLDS_MIXED" \
+    --main-dir "$REPO_ROOT" \
+    --staging-dir "$EPH_REPO" \
+    --dataplane-dir "$DATAPLANE_DIR" >/dev/null 2>&1; then
+    echo "ERROR: strict verify-holds.sh must fail on mixed valid+invalid holds branch" >&2
+    exit 1
+  fi
+  MIXED_OUT="${TMP_DIR}/mixed-active-out"
+  MIXED_LOG="$("${SCRIPT_DIR}/verify-holds.sh" \
+    --holds-dir "$EPH_HOLDS_MIXED" \
+    --main-dir "$REPO_ROOT" \
+    --staging-dir "$EPH_REPO" \
+    --dataplane-dir "$DATAPLANE_DIR" \
+    --out-active-staging-holds "$MIXED_OUT" \
+    --skip-invalid)"
+  if [[ "$MIXED_LOG" != *"::error::"* ]] || [[ ! -f "${MIXED_OUT}/${LATEST_HEX}.json" ]] || [[ -f "${MIXED_OUT}/1111111111111111111111111111111111111111111111111111111111111111.json" ]]; then
+    echo "ERROR: --skip-invalid must annotate ::error:: and publish only the valid hold" >&2
+    exit 1
+  fi
+  echo "OK: --skip-invalid skipped bad entries with ::error:: and preserved valid hold"
+
+  # 15. Hold duration > 7 days and future issued_at (> 5m skew) MUST be refused.
+  EPH_HOLDS_TOOLONG="${TMP_DIR}/holds-too-long"
+  mkdir -p "${EPH_HOLDS_TOOLONG}/.github/workflows" "${EPH_HOLDS_TOOLONG}/staging/holds"
+  cp "${REPO_ROOT}/.github/workflows/holds-publish.yml" "${EPH_HOLDS_TOOLONG}/.github/workflows/holds-publish.yml"
+  (
+    cd "$DATAPLANE_DIR"
+    go run "${TMP_DIR}/sign_targets.go" \
+      sign-custom-hold \
+      "${EPH_HOLDS_TOOLONG}/staging/holds/${LATEST_HEX}.json" \
+      "$LATEST_DIGEST" \
+      "hold over 7 days" \
+      "${KEYS_DIR}/t1.pem" \
+      0 \
+      604801
+  )
+  if "${SCRIPT_DIR}/verify-holds.sh" \
+    --holds-dir "$EPH_HOLDS_TOOLONG" \
+    --main-dir "$REPO_ROOT" \
+    --staging-dir "$EPH_REPO" \
+    --dataplane-dir "$DATAPLANE_DIR" >/dev/null 2>&1; then
+    echo "ERROR: hold over 7 days must be refused" >&2
+    exit 1
+  fi
+
+  EPH_HOLDS_FUTURE="${TMP_DIR}/holds-future-issued"
+  mkdir -p "${EPH_HOLDS_FUTURE}/.github/workflows" "${EPH_HOLDS_FUTURE}/staging/holds"
+  cp "${REPO_ROOT}/.github/workflows/holds-publish.yml" "${EPH_HOLDS_FUTURE}/.github/workflows/holds-publish.yml"
+  (
+    cd "$DATAPLANE_DIR"
+    go run "${TMP_DIR}/sign_targets.go" \
+      sign-custom-hold \
+      "${EPH_HOLDS_FUTURE}/staging/holds/${LATEST_HEX}.json" \
+      "$LATEST_DIGEST" \
+      "future issued_at hold" \
+      "${KEYS_DIR}/t1.pem" \
+      600 \
+      86400
+  )
+  if "${SCRIPT_DIR}/verify-holds.sh" \
+    --holds-dir "$EPH_HOLDS_FUTURE" \
+    --main-dir "$REPO_ROOT" \
+    --staging-dir "$EPH_REPO" \
+    --dataplane-dir "$DATAPLANE_DIR" >/dev/null 2>&1; then
+    echo "ERROR: hold with issued_at > now + 5m skew must be refused" >&2
+    exit 1
+  fi
+  echo "OK: hold > 7 days and future issued_at (> 5m skew) refused"
+
+  # 16. Deleting a live hold on the holds branch MUST NOT remove it from the published feed.
+  EPH_HOLDS_EMPTY="${TMP_DIR}/holds-empty"
+  mkdir -p "${EPH_HOLDS_EMPTY}/.github/workflows"
+  cp "${REPO_ROOT}/.github/workflows/holds-publish.yml" "${EPH_HOLDS_EMPTY}/.github/workflows/holds-publish.yml"
+
+  PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
+  python3 -m http.server "$PORT" --bind 127.0.0.1 --directory "${TMP_DIR}/out-held-resigned" >/dev/null 2>&1 &
+  HTTP_PID=$!
+  sleep 1
+
+  "${SCRIPT_DIR}/resign-staging.sh" \
+    --staging-dir "$EPH_REPO" \
+    --main-dir "$REPO_ROOT" \
+    --holds-dir "$EPH_HOLDS_EMPTY" \
+    --out-dir "${TMP_DIR}/out-carried-forward" \
+    --dataplane-dir "$DATAPLANE_DIR" \
+    --online-key "${KEYS_DIR}/online.pem" \
+    --live-feed-url "http://127.0.0.1:${PORT}/staging" \
+    --require-existing-live
+
+  kill "$HTTP_PID" 2>/dev/null || true
+  wait "$HTTP_PID" 2>/dev/null || true
+  HTTP_PID=""
+
+  if [[ ! -f "${TMP_DIR}/out-carried-forward/staging/holds/${LATEST_HEX}.json" ]]; then
+    echo "ERROR: deleting a live hold from holds branch must not remove it from published feed" >&2
+    exit 1
+  fi
+  echo "OK: deleting a live hold on holds branch carried it forward in published feed"
+
+  # 17. Two holds for one digest: later expires wins (can extend, cannot shorten).
+  EPH_HOLDS_SHORT="${TMP_DIR}/holds-short-3d"
+  mkdir -p "${EPH_HOLDS_SHORT}/.github/workflows" "${EPH_HOLDS_SHORT}/staging/holds"
+  cp "${REPO_ROOT}/.github/workflows/holds-publish.yml" "${EPH_HOLDS_SHORT}/.github/workflows/holds-publish.yml"
+  (
+    cd "$DATAPLANE_DIR"
+    go run "${TMP_DIR}/sign_targets.go" \
+      sign-custom-hold \
+      "${EPH_HOLDS_SHORT}/staging/holds/${LATEST_HEX}.json" \
+      "$LATEST_DIGEST" \
+      "shorter 3-day hold" \
+      "${KEYS_DIR}/t1.pem" \
+      0 \
+      259200
+  )
+  EPH_HOLDS_LONG="${TMP_DIR}/holds-long-6d"
+  mkdir -p "${EPH_HOLDS_LONG}/.github/workflows" "${EPH_HOLDS_LONG}/staging/holds"
+  cp "${REPO_ROOT}/.github/workflows/holds-publish.yml" "${EPH_HOLDS_LONG}/.github/workflows/holds-publish.yml"
+  (
+    cd "$DATAPLANE_DIR"
+    go run "${TMP_DIR}/sign_targets.go" \
+      sign-custom-hold \
+      "${EPH_HOLDS_LONG}/staging/holds/${LATEST_HEX}.json" \
+      "$LATEST_DIGEST" \
+      "longer 6-day hold" \
+      "${KEYS_DIR}/t2.pem" \
+      0 \
+      518400
+  )
+  LIVE_SHORT_DIR="${TMP_DIR}/live-holds-short"
+  LIVE_LONG_DIR="${TMP_DIR}/live-holds-long"
+  mkdir -p "$LIVE_SHORT_DIR" "$LIVE_LONG_DIR"
+  cp "${EPH_HOLDS_SHORT}/staging/holds/${LATEST_HEX}.json" "${LIVE_SHORT_DIR}/${LATEST_HEX}.json"
+  cp "${EPH_HOLDS_LONG}/staging/holds/${LATEST_HEX}.json" "${LIVE_LONG_DIR}/${LATEST_HEX}.json"
+
+  # Live=6d, branch=3d -> 6d wins (cannot shorten).
+  WIN_NO_SHORTEN="${TMP_DIR}/win-no-shorten"
+  "${SCRIPT_DIR}/verify-holds.sh" \
+    --holds-dir "$EPH_HOLDS_SHORT" \
+    --live-holds-dir "$LIVE_LONG_DIR" \
+    --main-dir "$REPO_ROOT" \
+    --staging-dir "$EPH_REPO" \
+    --dataplane-dir "$DATAPLANE_DIR" \
+    --out-active-staging-holds "$WIN_NO_SHORTEN"
+  if [[ "$(jq -r '.signed.reason' "${WIN_NO_SHORTEN}/${LATEST_HEX}.json")" != "longer 6-day hold" ]]; then
+    echo "ERROR: shorter hold on branch must not shorten longer live hold" >&2
+    exit 1
+  fi
+
+  # Live=3d, branch=6d -> 6d wins (extension works).
+  WIN_EXTEND="${TMP_DIR}/win-extend"
+  "${SCRIPT_DIR}/verify-holds.sh" \
+    --holds-dir "$EPH_HOLDS_LONG" \
+    --live-holds-dir "$LIVE_SHORT_DIR" \
+    --main-dir "$REPO_ROOT" \
+    --staging-dir "$EPH_REPO" \
+    --dataplane-dir "$DATAPLANE_DIR" \
+    --out-active-staging-holds "$WIN_EXTEND"
+  if [[ "$(jq -r '.signed.reason' "${WIN_EXTEND}/${LATEST_HEX}.json")" != "longer 6-day hold" ]]; then
+    echo "ERROR: longer hold on branch must extend shorter live hold" >&2
+    exit 1
+  fi
+  echo "OK: two holds for one digest keep the later expiry (extend allowed, shorten refused)"
+
+  # 18. Two-person lift on main removes exact matching hold_sha256; lift for different
+  #     hold_sha256 does NOT remove the hold.
+  LIVE_HOLD_SHA="sha256:$(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "${TMP_DIR}/out-carried-forward/staging/holds/${LATEST_HEX}.json")"
+
+  EPH_REPO_WRONG_LIFT="${TMP_DIR}/repo-wrong-lift"
+  cp -R "$EPH_REPO" "$EPH_REPO_WRONG_LIFT"
+  mkdir -p "${EPH_REPO_WRONG_LIFT}/hold-lifts"
+  cat > "${EPH_REPO_WRONG_LIFT}/hold-lifts/${LATEST_HEX}.json" <<EOF
+{
+  "schema": 1,
+  "digest": "${LATEST_DIGEST}",
+  "hold_sha256": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "reason": "lift for an older hold file"
+}
+EOF
+
+  PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
+  python3 -m http.server "$PORT" --bind 127.0.0.1 --directory "${TMP_DIR}/out-carried-forward" >/dev/null 2>&1 &
+  HTTP_PID=$!
+  sleep 1
+
+  "${SCRIPT_DIR}/resign-staging.sh" \
+    --staging-dir "$EPH_REPO_WRONG_LIFT" \
+    --main-dir "$REPO_ROOT" \
+    --holds-dir "$EPH_HOLDS" \
+    --out-dir "${TMP_DIR}/out-wrong-lift" \
+    --dataplane-dir "$DATAPLANE_DIR" \
+    --online-key "${KEYS_DIR}/online.pem" \
+    --live-feed-url "http://127.0.0.1:${PORT}/staging" \
+    --require-existing-live
+
+  if [[ ! -f "${TMP_DIR}/out-wrong-lift/staging/holds/${LATEST_HEX}.json" ]]; then
+    echo "ERROR: lift for a different hold_sha256 must not remove the hold" >&2
+    exit 1
+  fi
+
+  EPH_REPO_MATCH_LIFT="${TMP_DIR}/repo-match-lift"
+  cp -R "$EPH_REPO" "$EPH_REPO_MATCH_LIFT"
+  mkdir -p "${EPH_REPO_MATCH_LIFT}/hold-lifts"
+  cat > "${EPH_REPO_MATCH_LIFT}/hold-lifts/${LATEST_HEX}.json" <<EOF
+{
+  "schema": 1,
+  "digest": "${LATEST_DIGEST}",
+  "hold_sha256": "${LIVE_HOLD_SHA}",
+  "reason": "two-person lift after investigation"
+}
+EOF
+
+  "${SCRIPT_DIR}/resign-staging.sh" \
+    --staging-dir "$EPH_REPO_MATCH_LIFT" \
+    --main-dir "$REPO_ROOT" \
+    --holds-dir "$EPH_HOLDS" \
+    --out-dir "${TMP_DIR}/out-lifted" \
+    --dataplane-dir "$DATAPLANE_DIR" \
+    --online-key "${KEYS_DIR}/online.pem" \
+    --live-feed-url "http://127.0.0.1:${PORT}/staging" \
+    --require-existing-live
+
+  kill "$HTTP_PID" 2>/dev/null || true
+  wait "$HTTP_PID" 2>/dev/null || true
+  HTTP_PID=""
+
+  if [[ -e "${TMP_DIR}/out-lifted/staging/holds/${LATEST_HEX}.json" ]]; then
+    echo "ERROR: matching two-person lift on main must remove the hold from published feed" >&2
+    exit 1
+  fi
+  if [[ -e "${TMP_DIR}/out-lifted/staging/hold-lifts" ]]; then
+    echo "ERROR: hold-lifts/ control directory must not be copied into published feed" >&2
+    exit 1
+  fi
+  echo "OK: matching lift on main removed hold; lift for different hold_sha256 did not"
+
+  # 19. An expired live hold drops off automatically on re-sign.
+  cp -R "${TMP_DIR}/out-carried-forward" "${TMP_DIR}/out-expired-live-hold"
+  (
+    cd "$DATAPLANE_DIR"
+    go run "${TMP_DIR}/sign_targets.go" \
+      sign-expired-hold \
+      "${TMP_DIR}/out-expired-live-hold/staging/holds/${LATEST_HEX}.json" \
+      "$LATEST_DIGEST" \
+      "expired live hold" \
+      "${KEYS_DIR}/t1.pem"
+  )
+  PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
+  python3 -m http.server "$PORT" --bind 127.0.0.1 --directory "${TMP_DIR}/out-expired-live-hold" >/dev/null 2>&1 &
+  HTTP_PID=$!
+  sleep 1
+
+  "${SCRIPT_DIR}/resign-staging.sh" \
+    --staging-dir "$EPH_REPO" \
+    --main-dir "$REPO_ROOT" \
+    --holds-dir "$EPH_HOLDS_EMPTY" \
+    --out-dir "${TMP_DIR}/out-expired-dropped" \
+    --dataplane-dir "$DATAPLANE_DIR" \
+    --online-key "${KEYS_DIR}/online.pem" \
+    --live-feed-url "http://127.0.0.1:${PORT}/staging" \
+    --require-existing-live
+
+  kill "$HTTP_PID" 2>/dev/null || true
+  wait "$HTTP_PID" 2>/dev/null || true
+  HTTP_PID=""
+
+  if [[ -e "${TMP_DIR}/out-expired-dropped/staging/holds/${LATEST_HEX}.json" ]]; then
+    echo "ERROR: expired live hold must drop off on re-sign" >&2
+    exit 1
+  fi
+  echo "OK: expired live hold dropped off cleanly on re-sign"
+
+  # 20. verify_committed.go rejects staging/holds/ on main and validates staging/hold-lifts/ shape.
+  VERIFY_TMP="$(mktemp -d "${DATAPLANE_DIR}/.verify_main_rules.XXXXXX")"
+  cp "${SCRIPT_DIR}/verify_committed.go" "${VERIFY_TMP}/main.go"
+
+  EPH_REPO_WITH_HOLDS="${TMP_DIR}/repo-committed-holds"
+  cp -R "$EPH_REPO" "$EPH_REPO_WITH_HOLDS"
+  mkdir -p "${EPH_REPO_WITH_HOLDS}/holds"
+  cp "${HOLD_SIGN_REPO}/holds/${LATEST_HEX}.json" "${EPH_REPO_WITH_HOLDS}/holds/${LATEST_HEX}.json"
+  if (cd "$DATAPLANE_DIR" && CGO_ENABLED=0 go run "./$(basename "$VERIFY_TMP")" -repo "$EPH_REPO_WITH_HOLDS" -channel stable -min-sequence 1 >/dev/null 2>&1); then
+    echo "ERROR: verify_committed.go must reject committed holds/ on main" >&2
+    exit 1
+  fi
+
+  # Valid lift on main passes verify_committed.go.
+  (cd "$DATAPLANE_DIR" && CGO_ENABLED=0 go run "./$(basename "$VERIFY_TMP")" -repo "$EPH_REPO_MATCH_LIFT" -channel stable -min-sequence 1 >/dev/null)
+
+  # Malformed lift (unknown field) on main is rejected.
+  EPH_REPO_BAD_LIFT="${TMP_DIR}/repo-bad-lift"
+  cp -R "$EPH_REPO_MATCH_LIFT" "$EPH_REPO_BAD_LIFT"
+  cat > "${EPH_REPO_BAD_LIFT}/hold-lifts/${LATEST_HEX}.json" <<EOF
+{
+  "schema": 1,
+  "digest": "${LATEST_DIGEST}",
+  "hold_sha256": "${LIVE_HOLD_SHA}",
+  "reason": "bad lift",
+  "extra": true
+}
+EOF
+  if (cd "$DATAPLANE_DIR" && CGO_ENABLED=0 go run "./$(basename "$VERIFY_TMP")" -repo "$EPH_REPO_BAD_LIFT" -channel stable -min-sequence 1 >/dev/null 2>&1); then
+    echo "ERROR: verify_committed.go must reject malformed hold-lifts/ on main" >&2
+    exit 1
+  fi
+  rm -rf "$VERIFY_TMP"
+  VERIFY_TMP=""
+  echo "OK: main verification rejects committed holds/ and validates hold-lifts/ schema"
 fi

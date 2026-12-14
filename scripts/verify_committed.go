@@ -9,6 +9,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path"
@@ -26,9 +27,16 @@ import (
 	"github.com/theupdateframework/go-tuf/v2/metadata/trustedmetadata"
 )
 
-const maxHoldFileBytes = 64 * 1024
+const (
+	maxHoldFileBytes = 64 * 1024
+	maxHoldDuration  = 7 * 24 * time.Hour
+	maxHoldClockSkew = 5 * time.Minute
+)
 
-var holdRelPathRe = regexp.MustCompile(`^(staging|production)/holds/([0-9a-f]{64})\.json$`)
+var (
+	holdRelPathRe    = regexp.MustCompile(`^(staging|production)/holds/([0-9a-f]{64})\.json$`)
+	digestJSONNameRe = regexp.MustCompile(`^([0-9a-f]{64})\.json$`)
+)
 
 func main() {
 	repoDir := flag.String("repo", "", "path to committed TUF repository directory (e.g. staging)")
@@ -39,16 +47,23 @@ func main() {
 	nextDir := flag.String("next-dir", "", "newly assembled feed directory (for -verify-stateful-upgrade)")
 	pinnedRootPath := flag.String("pinned-root", "", "pinned root path (defaults to <repo>/metadata/1.root.json)")
 	holdsDir := flag.String("verify-holds-dir", "", "validate a holds branch directory against main roots")
+	liveHoldsDir := flag.String("live-holds-dir", "", "optional directory of live published staging hold files (<sha256>.json) to union with holds branch")
 	mainDir := flag.String("main-dir", "", "main repository root directory (for -verify-holds-dir)")
 	stagingDirOverride := flag.String("staging-dir", "", "optional staging TUF directory override for -verify-holds-dir (defaults to <main-dir>/staging)")
 	allowedTriggerWorkflow := flag.String("allowed-trigger-workflow", "", "optional trigger workflow relpath allowed on holds branch if byte-identical to main")
 	outActiveStagingHolds := flag.String("out-active-staging-holds", "", "optional directory to write verified active staging hold files")
+	skipInvalidHolds := flag.Bool("skip-invalid", false, "skip invalid entries on holds branch with ::error:: annotations instead of failing the walk")
 	verifyHeldFeed := flag.String("verify-release-held", "", "feed directory to verify release-verifier PollOnce reports held")
 	expectedHeldDigest := flag.String("expected-held-digest", "", "expected held manifest digest (sha256:...) for -verify-release-held")
 	flag.Parse()
 
 	if strings.TrimSpace(*holdsDir) != "" {
-		if err := verifyHoldsBranch(*holdsDir, *mainDir, *stagingDirOverride, *allowedTriggerWorkflow, *outActiveStagingHolds); err != nil {
+		policy := holdPolicy{
+			maxWindow:     maxHoldDuration,
+			maxFutureSkew: maxHoldClockSkew,
+			skipInvalid:   *skipInvalidHolds,
+		}
+		if err := verifyHoldsBranch(*holdsDir, *liveHoldsDir, *mainDir, *stagingDirOverride, *allowedTriggerWorkflow, *outActiveStagingHolds, policy); err != nil {
 			fmt.Fprintf(os.Stderr, "holds branch verification failed: %v\n", err)
 			os.Exit(1)
 		}
@@ -222,7 +237,11 @@ func verifyCommittedRepo(repoDir, pinnedPath, channelStr string, minSeq int64) e
 		return err
 	}
 
-	if err := verifyHolds(repoDir, tm.Root, now); err != nil {
+	if err := rejectCommittedHolds(repoDir); err != nil {
+		return err
+	}
+
+	if _, err := loadHoldLifts(repoDir); err != nil {
 		return err
 	}
 
@@ -358,29 +377,114 @@ func verifyRevocations(repoDir string, root *metadata.Metadata[metadata.RootType
 	return rl, nil
 }
 
-func verifyHolds(repoDir string, root *metadata.Metadata[metadata.RootType], now time.Time) error {
+type HoldLift struct {
+	Schema     int            `json:"schema"`
+	Digest     release.Digest `json:"digest"`
+	HoldSHA256 release.Digest `json:"hold_sha256"`
+	Reason     string         `json:"reason"`
+}
+
+func parseHoldLift(filename string, raw []byte) (HoldLift, error) {
+	var lift HoldLift
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&lift); err != nil {
+		return HoldLift{}, fmt.Errorf("parse hold lift %s: %w", filename, err)
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+		return HoldLift{}, fmt.Errorf("parse hold lift %s: trailing data after JSON object", filename)
+	}
+	if lift.Schema != release.CurrentSchemaVersion {
+		return HoldLift{}, fmt.Errorf("hold lift %s: unsupported schema %d (want %d)", filename, lift.Schema, release.CurrentSchemaVersion)
+	}
+	if !lift.Digest.Valid() {
+		return HoldLift{}, fmt.Errorf("hold lift %s: invalid digest %q", filename, lift.Digest)
+	}
+	if lift.Digest.Hex()+".json" != filename {
+		return HoldLift{}, fmt.Errorf("hold lift filename %q does not match digest %s", filename, lift.Digest)
+	}
+	if !lift.HoldSHA256.Valid() {
+		return HoldLift{}, fmt.Errorf("hold lift %s: invalid hold_sha256 %q", filename, lift.HoldSHA256)
+	}
+	if strings.TrimSpace(lift.Reason) == "" {
+		return HoldLift{}, fmt.Errorf("hold lift %s: reason is required", filename)
+	}
+	return lift, nil
+}
+
+func loadHoldLifts(repoDir string) (map[release.Digest]HoldLift, error) {
+	liftsDir := filepath.Join(repoDir, "hold-lifts")
+	dirInfo, err := os.Lstat(liftsDir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("stat hold-lifts/: %w", err)
+	}
+	if dirInfo.Mode()&fs.ModeSymlink != 0 || !dirInfo.IsDir() {
+		return nil, errors.New("hold-lifts/ must be a regular directory")
+	}
+	entries, err := os.ReadDir(liftsDir)
+	if err != nil {
+		return nil, fmt.Errorf("read hold-lifts/: %w", err)
+	}
+	lifts := make(map[release.Digest]HoldLift, len(entries))
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.Type()&fs.ModeSymlink != 0 {
+			return nil, fmt.Errorf("hold-lifts/%s: symlinks are not allowed", name)
+		}
+		if entry.IsDir() || !entry.Type().IsRegular() {
+			return nil, fmt.Errorf("hold-lifts/%s: only regular <sha256>.json files are allowed", name)
+		}
+		if !digestJSONNameRe.MatchString(name) {
+			return nil, fmt.Errorf("hold-lifts/%s: filename must be <64-lowercase-hex>.json", name)
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return nil, fmt.Errorf("stat hold-lifts/%s: %w", name, err)
+		}
+		if info.Size() > maxHoldFileBytes {
+			return nil, fmt.Errorf("hold-lifts/%s exceeds %d-byte limit", name, maxHoldFileBytes)
+		}
+		raw, err := os.ReadFile(filepath.Join(liftsDir, name))
+		if err != nil {
+			return nil, fmt.Errorf("read hold-lifts/%s: %w", name, err)
+		}
+		lift, err := parseHoldLift(name, raw)
+		if err != nil {
+			return nil, err
+		}
+		lifts[lift.Digest] = lift
+	}
+	return lifts, nil
+}
+
+type holdPolicy struct {
+	maxWindow     time.Duration // 0 disables upper-bound check until configured
+	maxFutureSkew time.Duration // 0 disables issued_at future-skew check until configured
+	skipInvalid   bool
+}
+
+type verifiedHoldCandidate struct {
+	name       string
+	digest     release.Digest
+	holdSHA256 release.Digest
+	expiresAt  time.Time
+	raw        []byte
+}
+
+func rejectCommittedHolds(repoDir string) error {
 	holdsDir := filepath.Join(repoDir, "holds")
-	entries, err := os.ReadDir(holdsDir)
+	_, err := os.Lstat(holdsDir)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}
 	if err != nil {
-		return fmt.Errorf("read holds/: %w", err)
+		return fmt.Errorf("stat holds/: %w", err)
 	}
-	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
-			continue
-		}
-		path := filepath.Join(holdsDir, entry.Name())
-		raw, err := os.ReadFile(path)
-		if err != nil {
-			return err
-		}
-		if _, err := verifySignedHoldFile(entry.Name(), raw, root, now); err != nil {
-			return err
-		}
-	}
-	return nil
+	return errors.New("holds/ must not be committed on main; publish holds via the holds branch")
 }
 
 func holdAllowedKeyIDs(root *metadata.Metadata[metadata.RootType]) []string {
@@ -399,36 +503,66 @@ func holdAllowedKeyIDs(root *metadata.Metadata[metadata.RootType]) []string {
 	return ids
 }
 
-func verifySignedHoldFile(filename string, raw []byte, root *metadata.Metadata[metadata.RootType], now time.Time) (bool, error) {
+func validateHoldWindowPolicy(hold releasetrust.Hold, now time.Time, policy holdPolicy) (time.Time, error) {
+	issuedAt, err := time.Parse(time.RFC3339, hold.IssuedAt)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("parse issued_at: %w", err)
+	}
+	expiresAt, err := time.Parse(time.RFC3339, hold.Expires)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("parse expires: %w", err)
+	}
+	if policy.maxFutureSkew > 0 && issuedAt.After(now.Add(policy.maxFutureSkew)) {
+		return time.Time{}, fmt.Errorf("hold issued_at %s exceeds allowed clock skew (%s)", hold.IssuedAt, policy.maxFutureSkew)
+	}
+	if policy.maxWindow > 0 && expiresAt.Sub(issuedAt) > policy.maxWindow {
+		return time.Time{}, fmt.Errorf("hold duration %s exceeds maximum allowed window (%s)", expiresAt.Sub(issuedAt), policy.maxWindow)
+	}
+	return expiresAt, nil
+}
+
+func verifySignedHoldFile(filename string, raw []byte, root *metadata.Metadata[metadata.RootType], now time.Time, policy holdPolicy) (*verifiedHoldCandidate, bool, error) {
 	env, err := releasetrust.ParseSignedEnvelope(raw)
 	if err != nil {
-		return false, fmt.Errorf("parse hold envelope %s: %w", filename, err)
+		return nil, false, fmt.Errorf("parse hold envelope %s: %w", filename, err)
 	}
 	hold, err := releasetrust.ParseHold(env.Signed)
 	if err != nil {
-		return false, fmt.Errorf("parse hold %s: %w", filename, err)
+		return nil, false, fmt.Errorf("parse hold %s: %w", filename, err)
 	}
 	expectedPath, err := releasetrust.HoldPath(hold.Digest)
 	if err != nil {
-		return false, fmt.Errorf("hold %s digest: %w", filename, err)
+		return nil, false, fmt.Errorf("hold %s digest: %w", filename, err)
 	}
 	if filepath.Base(expectedPath) != filename {
-		return false, fmt.Errorf("hold filename %q does not match digest %s", filename, hold.Digest)
-	}
-	allowed := holdAllowedKeyIDs(root)
-	if err := releasetrust.VerifyEnvelopeSignatures(env.Signed, env.Signatures, root.Signed.Keys, allowed, 1); err != nil {
-		return false, fmt.Errorf("verify hold %s signature: %w", filename, err)
+		return nil, false, fmt.Errorf("hold filename %q does not match digest %s", filename, hold.Digest)
 	}
 	active, err := hold.IsActive(now)
 	if err != nil {
-		return false, fmt.Errorf("hold %s active check: %w", filename, err)
+		return nil, false, fmt.Errorf("hold %s active check: %w", filename, err)
 	}
-	if active {
-		if _, ok := releasetrust.VerifyHold(raw, hold.Digest, root, now); !ok {
-			return false, fmt.Errorf("hold %s failed releasetrust.VerifyHold check", filename)
-		}
+	// An expired hold must never block publishing, regardless of its signature.
+	if !active {
+		return nil, false, nil
 	}
-	return active, nil
+	expiresAt, err := validateHoldWindowPolicy(hold, now, policy)
+	if err != nil {
+		return nil, false, fmt.Errorf("hold %s policy: %w", filename, err)
+	}
+	allowed := holdAllowedKeyIDs(root)
+	if err := releasetrust.VerifyEnvelopeSignatures(env.Signed, env.Signatures, root.Signed.Keys, allowed, 1); err != nil {
+		return nil, false, fmt.Errorf("verify hold %s signature: %w", filename, err)
+	}
+	if _, ok := releasetrust.VerifyHold(raw, hold.Digest, root, now); !ok {
+		return nil, false, fmt.Errorf("hold %s failed releasetrust.VerifyHold check", filename)
+	}
+	return &verifiedHoldCandidate{
+		name:       filename,
+		digest:     hold.Digest,
+		holdSHA256: release.DigestBytes(raw),
+		expiresAt:  expiresAt,
+		raw:        raw,
+	}, true, nil
 }
 
 func allowedHoldBranchDirs(allowedTriggerWorkflow string) map[string]bool {
@@ -449,7 +583,7 @@ func allowedHoldBranchDirs(allowedTriggerWorkflow string) map[string]bool {
 	return dirs
 }
 
-func verifyHoldsBranch(holdsDir, mainDir, stagingDirOverride, allowedTriggerWorkflow, outActiveStagingHolds string) error {
+func verifyHoldsBranch(holdsDir, liveHoldsDir, mainDir, stagingDirOverride, allowedTriggerWorkflow, outActiveStagingHolds string, policy holdPolicy) error {
 	if strings.TrimSpace(mainDir) == "" {
 		return errors.New("-main-dir is required with -verify-holds-dir")
 	}
@@ -461,16 +595,44 @@ func verifyHoldsBranch(holdsDir, mainDir, stagingDirOverride, allowedTriggerWork
 		return fmt.Errorf("invalid -allowed-trigger-workflow %q", allowedTriggerWorkflow)
 	}
 
+	stagingDir := filepath.Join(mainDir, "staging")
+	if strings.TrimSpace(stagingDirOverride) != "" {
+		stagingDir = stagingDirOverride
+	}
+
 	now := time.Now().UTC()
 	allowedDirs := allowedHoldBranchDirs(allowedTrigger)
 	rootsByEnv := make(map[string]*metadata.Metadata[metadata.RootType])
-
-	type activeStagingHold struct {
-		name string
-		raw  []byte
+	loadEnvRoot := func(envName string) (*metadata.Metadata[metadata.RootType], error) {
+		if root, ok := rootsByEnv[envName]; ok {
+			return root, nil
+		}
+		metaDir := filepath.Join(mainDir, envName, "metadata")
+		if envName == "staging" {
+			metaDir = filepath.Join(stagingDir, "metadata")
+		}
+		tm, _, err := verifyRootChain(metaDir, "", now)
+		if err != nil {
+			return nil, err
+		}
+		rootsByEnv[envName] = tm.Root
+		return tm.Root, nil
 	}
-	var activeStaging []activeStagingHold
-	var totalHolds, expiredHolds int
+
+	stagingCandidates := make(map[release.Digest][]verifiedHoldCandidate)
+	var branchValid, liveValid, expiredHolds, skippedInvalid int
+
+	handleInvalid := func(err error, skipDir bool) error {
+		if !policy.skipInvalid {
+			return err
+		}
+		skippedInvalid++
+		fmt.Printf("::error::Skipping invalid holds branch entry: %v\n", err)
+		if skipDir {
+			return filepath.SkipDir
+		}
+		return nil
+	}
 
 	err := filepath.WalkDir(holdsDir, func(fullPath string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
@@ -491,23 +653,23 @@ func verifyHoldsBranch(holdsDir, mainDir, stagingDirOverride, allowedTriggerWork
 			return nil
 		}
 		if d.Type()&fs.ModeSymlink != 0 {
-			return fmt.Errorf("symlinks are refused on holds branch: %s", rel)
+			return handleInvalid(fmt.Errorf("symlinks are refused on holds branch: %s", rel), false)
 		}
 		if d.IsDir() {
 			if !allowedDirs[rel] {
-				return fmt.Errorf("disallowed directory on holds branch (only <env>/holds/ is permitted): %s", rel)
+				return handleInvalid(fmt.Errorf("disallowed directory on holds branch (only <env>/holds/ is permitted): %s", rel), true)
 			}
 			return nil
 		}
 		if !d.Type().IsRegular() {
-			return fmt.Errorf("non-regular file refused on holds branch: %s", rel)
+			return handleInvalid(fmt.Errorf("non-regular file refused on holds branch: %s", rel), false)
 		}
 		info, err := d.Info()
 		if err != nil {
 			return fmt.Errorf("stat %s on holds branch: %w", rel, err)
 		}
 		if info.Size() > maxHoldFileBytes {
-			return fmt.Errorf("file %s on holds branch exceeds %d-byte limit (got %d)", rel, maxHoldFileBytes, info.Size())
+			return handleInvalid(fmt.Errorf("file %s on holds branch exceeds %d-byte limit (got %d)", rel, maxHoldFileBytes, info.Size()), false)
 		}
 
 		if allowedTrigger != "" && rel == allowedTrigger {
@@ -520,50 +682,125 @@ func verifyHoldsBranch(holdsDir, mainDir, stagingDirOverride, allowedTriggerWork
 				return fmt.Errorf("read main trigger workflow %s: %w", rel, err)
 			}
 			if !bytes.Equal(holdsRaw, mainRaw) {
-				return fmt.Errorf("trigger workflow %s on holds branch differs from main", rel)
+				return handleInvalid(fmt.Errorf("trigger workflow %s on holds branch differs from main", rel), false)
 			}
 			return nil
 		}
 
 		matches := holdRelPathRe.FindStringSubmatch(rel)
 		if matches == nil {
-			return fmt.Errorf("disallowed file on holds branch (only <env>/holds/<sha256>.json is permitted): %s", rel)
+			return handleInvalid(fmt.Errorf("disallowed file on holds branch (only <env>/holds/<sha256>.json is permitted): %s", rel), false)
 		}
 		envName := matches[1]
-		root, ok := rootsByEnv[envName]
-		if !ok {
-			metaDir := filepath.Join(mainDir, envName, "metadata")
-			if envName == "staging" && strings.TrimSpace(stagingDirOverride) != "" {
-				metaDir = filepath.Join(stagingDirOverride, "metadata")
-			}
-			tm, _, err := verifyRootChain(metaDir, "", now)
-			if err != nil {
-				return fmt.Errorf("load %s root from main for hold %s: %w", envName, rel, err)
-			}
-			root = tm.Root
-			rootsByEnv[envName] = root
+		root, err := loadEnvRoot(envName)
+		if err != nil {
+			return handleInvalid(fmt.Errorf("load %s root from main for hold %s: %w", envName, rel, err), false)
 		}
 
 		raw, err := os.ReadFile(fullPath)
 		if err != nil {
 			return fmt.Errorf("read hold %s: %w", rel, err)
 		}
-		active, err := verifySignedHoldFile(path.Base(rel), raw, root, now)
+		cand, active, err := verifySignedHoldFile(path.Base(rel), raw, root, now, policy)
 		if err != nil {
-			return fmt.Errorf("%s: %w", rel, err)
+			return handleInvalid(fmt.Errorf("%s: %w", rel, err), false)
 		}
-		totalHolds++
 		if !active {
 			expiredHolds++
 			return nil
 		}
+		branchValid++
 		if envName == "staging" {
-			activeStaging = append(activeStaging, activeStagingHold{name: path.Base(rel), raw: raw})
+			stagingCandidates[cand.digest] = append(stagingCandidates[cand.digest], *cand)
 		}
 		return nil
 	})
 	if err != nil {
 		return err
+	}
+
+	if strings.TrimSpace(liveHoldsDir) != "" {
+		entries, err := os.ReadDir(liveHoldsDir)
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("read live holds dir %s: %w", liveHoldsDir, err)
+		}
+		if len(entries) > 0 {
+			stagingRoot, err := loadEnvRoot("staging")
+			if err != nil {
+				return fmt.Errorf("load staging root for live holds: %w", err)
+			}
+			for _, entry := range entries {
+				name := entry.Name()
+				if entry.IsDir() || !entry.Type().IsRegular() || !digestJSONNameRe.MatchString(name) {
+					continue
+				}
+				info, err := entry.Info()
+				if err != nil {
+					return fmt.Errorf("stat live hold %s: %w", name, err)
+				}
+				if info.Size() > maxHoldFileBytes {
+					fmt.Printf("::error::Skipping oversized live hold %s (%d bytes)\n", name, info.Size())
+					skippedInvalid++
+					continue
+				}
+				raw, err := os.ReadFile(filepath.Join(liveHoldsDir, name))
+				if err != nil {
+					return fmt.Errorf("read live hold %s: %w", name, err)
+				}
+				cand, active, err := verifySignedHoldFile(name, raw, stagingRoot, now, policy)
+				if err != nil {
+					fmt.Printf("::error::Skipping invalid live hold %s: %v\n", name, err)
+					skippedInvalid++
+					continue
+				}
+				if !active {
+					expiredHolds++
+					continue
+				}
+				liveValid++
+				stagingCandidates[cand.digest] = append(stagingCandidates[cand.digest], *cand)
+			}
+		}
+	}
+
+	lifts, err := loadHoldLifts(stagingDir)
+	if err != nil {
+		return err
+	}
+
+	// Enforce: published holds = (valid live holds U valid holds on branch) - lifted.
+	// When multiple unlifted holds exist for one digest, keep the one with the later expires.
+	var published []verifiedHoldCandidate
+	var liftedCount int
+	digests := make([]string, 0, len(stagingCandidates))
+	for d := range stagingCandidates {
+		digests = append(digests, string(d))
+	}
+	slices.Sort(digests)
+	for _, dStr := range digests {
+		d := release.Digest(dStr)
+		lift, hasLift := lifts[d]
+		var best *verifiedHoldCandidate
+		seenSHA := make(map[release.Digest]bool)
+		for _, cand := range stagingCandidates[d] {
+			if seenSHA[cand.holdSHA256] {
+				continue
+			}
+			seenSHA[cand.holdSHA256] = true
+			if hasLift && lift.HoldSHA256 == cand.holdSHA256 {
+				liftedCount++
+				continue
+			}
+			if best == nil ||
+				cand.expiresAt.After(best.expiresAt) ||
+				(cand.expiresAt.Equal(best.expiresAt) && cand.holdSHA256 > best.holdSHA256) {
+				c := cand
+				best = &c
+			}
+		}
+		if best != nil {
+			published = append(published, *best)
+		}
 	}
 
 	if strings.TrimSpace(outActiveStagingHolds) != "" {
@@ -579,7 +816,7 @@ func verifyHoldsBranch(holdsDir, mainDir, stagingDirOverride, allowedTriggerWork
 				return fmt.Errorf("clean active staging holds dir: %w", err)
 			}
 		}
-		for _, h := range activeStaging {
+		for _, h := range published {
 			dst := filepath.Join(outActiveStagingHolds, h.name)
 			if err := os.WriteFile(dst, h.raw, 0o644); err != nil {
 				return fmt.Errorf("write active hold %s: %w", h.name, err)
@@ -587,7 +824,8 @@ func verifyHoldsBranch(holdsDir, mainDir, stagingDirOverride, allowedTriggerWork
 		}
 	}
 
-	fmt.Printf("Verified holds branch: total=%d active_staging=%d expired=%d\n", totalHolds, len(activeStaging), expiredHolds)
+	fmt.Printf("Verified holds branch: branch_valid=%d live_valid=%d expired=%d lifted=%d published_staging=%d skipped_invalid=%d\n",
+		branchValid, liveValid, expiredHolds, liftedCount, len(published), skippedInvalid)
 	return nil
 }
 

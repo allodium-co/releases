@@ -50,28 +50,43 @@ holds publish from a dedicated orphan `holds` branch so any one signer can land
 a hold immediately without waiting for the other signer:
 
 - **Who can push:** a branch ruleset on `holds` restricts pushes to release
-  signers, requires signed commits, and blocks force-pushes and deletion, with
-  no second-reviewer requirement.
+  signers, requires signed commits, blocks force-pushes and deletion, and has
+  no bypass actors and no second-reviewer requirement.
 - **What may live on `holds`:** only `<env>/holds/<sha256>.json` files and an
-  unmodified copy of `.github/workflows/holds-publish.yml`. Any file outside
-  `<env>/holds/` (such as `targets`, `root`, `revocations.json`, scripts, or a
-  modified workflow), any symlink, or any hold signed by an unknown or non-root/
-  non-targets key is refused by `scripts/verify-holds.sh` before signing or
-  deployment.
+  unmodified copy of `.github/workflows/holds-publish.yml`. On pushes to
+  `holds`, any file outside `<env>/holds/` (such as `targets`, `root`,
+  `revocations.json`, scripts, or a modified workflow), any symlink, or any
+  invalid active hold causes a hard failure so the pushing signer sees it. On
+  scheduled, `main`-push, and manual re-signs, invalid entries on `holds` emit
+  `::error::` annotations and are skipped so one bad file cannot stall
+  timestamp re-signing. Expired holds never block publishing.
+- **What makes a hold valid:** strict signed envelope, filename matching the
+  manifest digest, valid signature from a current `root` or `targets` key
+  (threshold 1), unexpired, duration `expires - issued_at <= 7 days`, and
+  `issued_at <= now + 5m` clock skew.
 - **How it publishes without weakening `main`:** pushing to `holds` runs
   `.github/workflows/holds-publish.yml` with `permissions: {}` and no secrets,
   which triggers `.github/workflows/resign-staging.yml` on `main` via
   `workflow_run`. Because `resign-staging.yml` always executes from `main`, the
   `staging-signing` and `github-pages` environments stay strictly `main`-only.
-  The workflow takes `<env>/holds/<sha256>.json` from `holds` and everything
-  else from `main`, and publishes a hold only if it verifies against the current
-  root's `root` or `targets` keys.
-- **Persistence across re-signs:** daily scheduled re-signs and merges to `main`
-  also overlay verified active holds from `holds`, so an active hold remains
-  served until it expires (7 days by default) or is removed from `holds`.
+  `resign-staging.yml` requires `refs/heads/holds` to exist (failing closed if
+  missing) and verifies live `refs/heads/main` and `refs/heads/holds` have not
+  moved before signing.
+- **Published hold rule (carry-forward, extension, and two-person lift):**
+  `published holds = (valid live holds ∪ valid holds on holds) − lifted`.
+  - **Deleting a file on `holds` does not lift a live hold:** any active,
+    valid hold already on the live feed is carried forward until it expires or
+    is lifted on `main`, so no single signer can cancel another signer's hold.
+  - **Extending / renewing a hold:** when two valid unlifted holds exist for
+    the same manifest digest, the one with the later `expires` wins. Any single
+    `root` or `targets` key may publish a fresh hold of up to 7 days at any
+    time, extending a hold but never shortening or removing it.
+  - **No committed holds on `main`:** `staging/holds/` must not be committed on
+    `main` (`verify-staging` rejects it).
 
-To publish a staging hold as a single signer (starting from an up-to-date `main`
-checkout so `allodium-release hold` can read `staging/metadata/<N>.root.json`):
+To publish (or extend) a staging hold as a single signer (starting from an
+up-to-date `main` checkout so `allodium-release hold` can read
+`staging/metadata/<N>.root.json`):
 
 ```bash
 # 1. Sign the hold with one staging root or targets key (writes staging/holds/<sha256>.json).
@@ -88,8 +103,28 @@ git commit -S -m "hold(staging): hold <version>"
 git push origin holds
 ```
 
-To lift a hold before its 7-day expiry, remove the file on `holds`, commit
-signed, and push.
+### Lifting a hold early (two-person review on `main`)
+
+Deleting a hold file on the `holds` branch does **not** remove an active hold
+from the live feed. Otherwise a hold lasts until its `expires` timestamp (at
+most 7 days), when it drops off automatically.
+
+To lift an active hold before it expires, merge a two-person reviewed pull
+request to `main` that adds `staging/hold-lifts/<manifest-sha256>.json` naming
+the exact SHA-256 of the hold file bytes being lifted:
+
+```json
+{
+  "schema": 1,
+  "digest": "sha256:<manifest-sha256>",
+  "hold_sha256": "sha256:<sha256-of-the-hold-file-bytes>",
+  "reason": "<why the hold is being lifted early>"
+}
+```
+
+The lift file needs no cryptographic signature because two-person branch
+protection on `main` is the authority. Binding the lift to `hold_sha256`
+ensures a subsequent new hold on the same manifest digest is never pre-lifted.
 
 ## Expiry windows
 
