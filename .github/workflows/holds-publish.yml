@@ -1,0 +1,15 @@
+name: Publish holds trigger
+
+on:
+  push:
+    branches: [holds]
+
+permissions: {}
+
+jobs:
+  trigger:
+    name: Trigger hold validation and publish
+    runs-on: ubuntu-latest
+    steps:
+      - name: Record holds branch push
+        run: echo "Triggered hold validation and publish for ${GITHUB_REF_NAME} at ${GITHUB_SHA}"
