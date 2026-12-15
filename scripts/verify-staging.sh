@@ -217,6 +217,28 @@ func main() {
 		if err := os.WriteFile(os.Args[2], out, 0o600); err != nil {
 			panic(err)
 		}
+	case "set-timestamp-expiry":
+		// set-timestamp-expiry: <timestamp-path> <key-pem> <duration-from-now, e.g. 48h10m>
+		d, err := time.ParseDuration(os.Args[4])
+		if err != nil {
+			panic(err)
+		}
+		ts, err := metadata.Timestamp().FromFile(os.Args[2])
+		if err != nil {
+			panic(err)
+		}
+		ts.Signed.Expires = time.Now().UTC().Add(d).Truncate(time.Second)
+		ts.ClearSignatures()
+		if _, err := ts.Sign(loadSigner(os.Args[3])); err != nil {
+			panic(err)
+		}
+		out, err := ts.ToBytes(true)
+		if err != nil {
+			panic(err)
+		}
+		if err := os.WriteFile(os.Args[2], out, 0o644); err != nil {
+			panic(err)
+		}
 	case "sign-raw-hold", "sign-expired-hold", "sign-custom-hold":
 		// sign-raw-hold / sign-expired-hold: <out-path> <digest> <reason> <key-pem>
 		// sign-custom-hold: <out-path> <digest> <reason> <key-pem> <issued-offset-sec> <duration-sec>
@@ -371,6 +393,22 @@ GOEOF
   )
   cp "${EPH_REPO}/metadata/3.targets.json" "${EPH_REPO}/metadata/targets.json"
 
+  # assert_timestamp_window <timestamp.json> <label>: the published timestamp
+  # must expire within 2 days (+5m skew) of now and have at least 47h left,
+  # i.e. it was freshly signed with the 2-day expiry.
+  assert_timestamp_window() {
+    python3 - "$1" "$2" <<'PY'
+import datetime as dt, json, sys
+doc = json.load(open(sys.argv[1], "r", encoding="utf-8"))
+exp = dt.datetime.fromisoformat(doc["signed"]["expires"].replace("Z", "+00:00"))
+rem = exp - dt.datetime.now(dt.timezone.utc)
+hours = rem.total_seconds() / 3600.0
+if not (dt.timedelta(hours=47) <= rem <= dt.timedelta(hours=48, minutes=5)):
+    sys.exit(f"ERROR: {sys.argv[2]}: timestamp v{doc['signed']['version']} expires at {doc['signed']['expires']} ({hours:.2f}h left), want 47h..48h")
+print(f"    {sys.argv[2]}: timestamp v{doc['signed']['version']} expires in {hours:.2f}h (<= 48h)")
+PY
+  }
+
   # 1. Verify HTTP 404 fails closed when --require-existing-live is set (default).
   mkdir -p "${TMP_DIR}/empty-site"
   PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
@@ -399,7 +437,7 @@ GOEOF
     --live-feed-url "http://127.0.0.1:${PORT}/staging" \
     --allow-initial-404 \
     --snapshot-expires-days 30 \
-    --timestamp-expires-days 7
+    --timestamp-expires-days 2
 
   kill "$HTTP_PID" 2>/dev/null || true
   wait "$HTTP_PID" 2>/dev/null || true
@@ -414,6 +452,27 @@ GOEOF
     exit 1
   fi
   echo "OK: initial empty feed published versioned 1.holds-index.json covered by snapshot v1"
+
+  # 2b. The published timestamp expires within 2 days of signing, and the
+  #     re-sign script refuses a longer timestamp expiry before doing anything.
+  assert_timestamp_window "${TMP_DIR}/out-v1/staging/metadata/timestamp.json" "initial publish"
+  for bad_days in 3 7 0 abc; do
+    set +e
+    BAD_ERR="$("${SCRIPT_DIR}/resign-staging.sh" \
+      --staging-dir "$EPH_REPO" \
+      --out-dir "${TMP_DIR}/out-ts-${bad_days}" \
+      --dataplane-dir "$DATAPLANE_DIR" \
+      --online-key "${KEYS_DIR}/online.pem" \
+      --live-feed-url "" \
+      --timestamp-expires-days "$bad_days" 2>&1 >/dev/null)"
+    BAD_RC=$?
+    set -e
+    if [[ "$BAD_RC" -eq 0 || -e "${TMP_DIR}/out-ts-${bad_days}" || "$BAD_ERR" != *"--timestamp-expires-days must be an integer between 1 and 2"* ]]; then
+      echo "ERROR: resign-staging.sh must refuse --timestamp-expires-days ${bad_days} before assembling a feed (rc=${BAD_RC}): ${BAD_ERR}" >&2
+      exit 1
+    fi
+  done
+  echo "OK: published timestamp expires within 2 days; --timestamp-expires-days 3, 7, 0 and non-numeric refused before signing"
 
   # 3. Expired-feed recovery: backdate live timestamp to 24h in the past, serve over HTTP,
   #    and verify resign-staging.sh recovers to v2 (retaining 1.snapshot.json) without failing.
@@ -462,18 +521,54 @@ GOEOF
   wait "$HTTP_PID" 2>/dev/null || true
   HTTP_PID=""
 
-  # 4. Short-expiry online metadata (2 days < 72h alarm threshold) MUST trip the freshness alarm.
-  cp -R "${TMP_DIR}/out-recovered/staging" "${TMP_DIR}/short-expiry"
-  "$CLI_BIN" sign timestamp \
-    --repo "${TMP_DIR}/short-expiry" \
-    --key "file:${KEYS_DIR}/online.pem" \
-    --expires-days 2 >/dev/null
+  # 4. Timestamp freshness window: the freshness check refuses a timestamp
+  #    with a longer expiry than 2 days, still accepts the feed after one
+  #    missed twice-daily re-sign, and alarms after two missed re-signs.
+  assert_timestamp_window "${TMP_DIR}/out-recovered/staging/metadata/timestamp.json" "expired-feed recovery"
+  "${SCRIPT_DIR}/check-feed-freshness.sh" --feed-dir "${TMP_DIR}/out-recovered/staging" >/dev/null
 
-  if "${SCRIPT_DIR}/check-feed-freshness.sh" --feed-dir "${TMP_DIR}/short-expiry" --min-hours 72 --offline-min-days 14 >/dev/null 2>&1; then
-    echo "ERROR: short-expiry timestamp (2d) failed to trip 72h freshness alarm" >&2
+  cp -R "${TMP_DIR}/out-recovered/staging" "${TMP_DIR}/long-expiry"
+  "$CLI_BIN" sign timestamp \
+    --repo "${TMP_DIR}/long-expiry" \
+    --key "file:${KEYS_DIR}/online.pem" \
+    --expires-days 7 >/dev/null
+  if LONG_ERR="$("${SCRIPT_DIR}/check-feed-freshness.sh" --feed-dir "${TMP_DIR}/long-expiry" 2>&1 >/dev/null)"; then
+    echo "ERROR: 7-day timestamp was accepted; the freshness check must refuse a timestamp expiry above 48h" >&2
     exit 1
   fi
-  echo "OK: 2-day timestamp tripped 72h online freshness alarm as expected"
+  if [[ "$LONG_ERR" != *"maximum timestamp expiry"* ]]; then
+    echo "ERROR: 7-day timestamp refused for the wrong reason: ${LONG_ERR}" >&2
+    exit 1
+  fi
+
+  cp -R "${TMP_DIR}/out-recovered/staging" "${TMP_DIR}/edge-expiry"
+  (
+    cd "$DATAPLANE_DIR"
+    go run "${TMP_DIR}/sign_targets.go" set-timestamp-expiry \
+      "${TMP_DIR}/edge-expiry/metadata/timestamp.json" "${KEYS_DIR}/online.pem" 48h10m
+  )
+  if "${SCRIPT_DIR}/check-feed-freshness.sh" --feed-dir "${TMP_DIR}/edge-expiry" >/dev/null 2>&1; then
+    echo "ERROR: timestamp expiring in 48h10m was accepted; the freshness check must refuse it" >&2
+    exit 1
+  fi
+  (
+    cd "$DATAPLANE_DIR"
+    go run "${TMP_DIR}/sign_targets.go" set-timestamp-expiry \
+      "${TMP_DIR}/edge-expiry/metadata/timestamp.json" "${KEYS_DIR}/online.pem" 47h55m
+  )
+  "${SCRIPT_DIR}/check-feed-freshness.sh" --feed-dir "${TMP_DIR}/edge-expiry" >/dev/null
+
+  NOW_PLUS_25H="$(python3 -c 'import datetime as dt; print((dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=25)).strftime("%Y-%m-%dT%H:%M:%SZ"))')"
+  NOW_PLUS_37H="$(python3 -c 'import datetime as dt; print((dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=37)).strftime("%Y-%m-%dT%H:%M:%SZ"))')"
+  if ! "${SCRIPT_DIR}/check-feed-freshness.sh" --feed-dir "${TMP_DIR}/out-recovered/staging" --now "$NOW_PLUS_25H" >/dev/null 2>&1; then
+    echo "ERROR: 2-day timestamp 25h after signing (one missed twice-daily re-sign) tripped the 12h freshness alarm" >&2
+    exit 1
+  fi
+  if "${SCRIPT_DIR}/check-feed-freshness.sh" --feed-dir "${TMP_DIR}/out-recovered/staging" --now "$NOW_PLUS_37H" >/dev/null 2>&1; then
+    echo "ERROR: 2-day timestamp 37h after signing (two missed twice-daily re-signs) failed to trip the 12h freshness alarm" >&2
+    exit 1
+  fi
+  echo "OK: timestamp expiry above 48h refused (7d and 48h10m), 47h55m accepted; 12h alarm passes at +25h and trips at +37h"
 
   # 5. Offline role expiry within --offline-min-days MUST trip the offline alarm.
   if "${SCRIPT_DIR}/check-feed-freshness.sh" --feed-dir "${TMP_DIR}/out-recovered/staging" --min-hours 72 --offline-min-days 35 >/dev/null 2>&1; then
@@ -564,7 +659,7 @@ GOEOF
   VERIFY_TMP=""
   echo "OK: single-signer targets key hold published and verifier Release status reported held"
 
-  # 7. Subsequent re-sign (e.g. daily cron) preserves the active hold and increments version.
+  # 7. Subsequent re-sign (e.g. scheduled cron) preserves the active hold and increments version.
   PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
   python3 -m http.server "$PORT" --bind 127.0.0.1 --directory "${TMP_DIR}/out-held" >/dev/null 2>&1 &
   HTTP_PID=$!
@@ -597,7 +692,8 @@ GOEOF
     echo "ERROR: expected 4.holds-index.json to preserve ${LATEST_DIGEST} -> ${HELD_FILE_SHA}" >&2
     exit 1
   fi
-  echo "OK: subsequent re-sign preserved active hold, bumped version to v4, and retained N/N-1/N-2 holds-index files"
+  assert_timestamp_window "${TMP_DIR}/out-held-resigned/staging/metadata/timestamp.json" "scheduled re-sign with active hold"
+  echo "OK: subsequent re-sign preserved active hold, bumped version to v4, retained N/N-1/N-2 holds-index files, and signed a 2-day timestamp"
 
   # 8. Single-signer root key hold is also accepted.
   HOLD_ROOT_REPO="${TMP_DIR}/hold-root-repo"

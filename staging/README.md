@@ -4,7 +4,7 @@ Published feed URL: `https://allodium-co.github.io/releases/staging`
 
 This directory holds the reviewed, committed TUF metadata for the staging root.
 Online roles (`snapshot`, `timestamp`, and versioned `metadata/<N>.holds-index.json`)
-are **not** committed here; they are re-signed daily by
+are **not** committed here; they are re-signed twice daily by
 `.github/workflows/resign-staging.yml` and deployed directly to GitHub Pages
 from an Actions artifact without creating commits.
 
@@ -20,8 +20,8 @@ from an Actions artifact without creating commits.
 | `targets/releases/<channel>/<version>.json` (+ `<sha256>.<version>.json`) | Yes | Listed in `targets` | — |
 | `charts/<name>-<version>.tgz` | Yes | Digest-pinned in release manifest | — |
 | `metadata/<N>.holds-index.json` | No (Actions artifact) | Covered by `snapshot` (`holds-index.json` meta entry; no unversioned copy; retained for `N`, `N-1`, `N-2`) | Bound to `snapshot` |
-| `metadata/<N>.snapshot.json` | No (Actions artifact) | 1-of-1 online key (`STAGING_ONLINE_SIGNING_KEY` in `staging-signing` env) | 30 days, re-signed daily |
-| `metadata/timestamp.json` | No (Actions artifact) | 1-of-1 online key (`STAGING_ONLINE_SIGNING_KEY` in `staging-signing` env) | 7 days, re-signed daily |
+| `metadata/<N>.snapshot.json` | No (Actions artifact) | 1-of-1 online key (`STAGING_ONLINE_SIGNING_KEY` in `staging-signing` env) | 30 days, re-signed twice daily |
+| `metadata/timestamp.json` | No (Actions artifact) | 1-of-1 online key (`STAGING_ONLINE_SIGNING_KEY` in `staging-signing` env) | 2 days (maximum, enforced), re-signed twice daily |
 
 ## Sigsum mode
 
@@ -58,12 +58,14 @@ go run ./scripts/build_probe_chart.go \
   -out /tmp/allodium-dataplane-compute-0.0.1-staging.3.tgz
 ```
 
-Check feed freshness across all roles (online roles >= 72h / 3d; offline roles
-`targets`, `revocations`, `root` >= 14d):
+Check feed freshness across all roles (`timestamp` >= 12h and <= 48h,
+`snapshot` >= 72h / 3d; offline roles `targets`, `revocations`, `root` >= 14d):
 
 ```bash
 ./scripts/check-feed-freshness.sh \
   --feed-url https://allodium-co.github.io/releases/staging \
+  --timestamp-min-hours 12 \
+  --timestamp-max-hours 48 \
   --min-hours 72 \
   --offline-min-days 14
 ```

@@ -25,7 +25,7 @@ live on the separate `holds` branch (see [Publishing a hold](#publishing-a-hold-
 
 Online metadata (`snapshot`, `timestamp`, and the versioned holds index
 `metadata/<N>.holds-index.json`) is **never committed** to git.
-`.github/workflows/resign-staging.yml` runs on a daily schedule, on merges to
+`.github/workflows/resign-staging.yml` runs on a twice-daily schedule, on merges to
 `main` touching `staging/`, via `workflow_dispatch`, and via `workflow_run`
 after pushes to the `holds` branch. It validates the `holds` branch against
 `main`'s root, overlays verified active `staging/holds/<sha256>.json` files onto
@@ -201,8 +201,30 @@ digest is never pre-lifted.
 | `revocations.json` | 2-of-3 offline root keys | 180 days (staging; CLI default 30 days) | On revocation or prior to expiry |
 | `holds/<sha256>.json` | 1-of-N root or targets key | 7 days | Temporary soak hold only |
 | `holds-index` (`metadata/<N>.holds-index.json`) | Covered by `snapshot` (1-of-1 online key) | Bound to `snapshot` (30 days) | Every publish (retained for `N`, `N-1`, `N-2`) |
-| `snapshot` (`metadata/<N>.snapshot.json`) | 1-of-1 online key | 30 days | Daily |
-| `timestamp` (`metadata/timestamp.json`) | 1-of-1 online key | 7 days | Daily |
+| `snapshot` (`metadata/<N>.snapshot.json`) | 1-of-1 online key | 30 days | Twice daily |
+| `timestamp` (`metadata/timestamp.json`) | 1-of-1 online key | 2 days (maximum, enforced) | Twice daily (scheduled) |
+
+### Timestamp freeze window
+
+A mirror, proxy or cache that replays an old but still valid `timestamp.json`
+points clients at an old snapshot and an old holds index, so it can hide a hold
+published after that timestamp was signed. A hold lasts up to 7 days, so the
+timestamp expiry must be much shorter: the staging timestamp is signed with a
+**2-day** expiry, which bounds the window in which a replayed timestamp can
+hide a hold to 2 days. The scheduled run of
+`.github/workflows/resign-staging.yml` re-signs it twice daily (03:17 and
+15:17 UTC), so an on-time feed always has roughly 36 to 48 hours left and one
+delayed or skipped scheduled run cannot expire it.
+
+The limit is enforced, not only defaulted:
+
+- `scripts/resign-staging.sh` refuses `--timestamp-expires-days` above 2
+  before assembling a feed.
+- `scripts/check-feed-freshness.sh` refuses any timestamp with more than
+  48 hours remaining (`--timestamp-max-hours`, 5 minutes of clock skew
+  allowed). It runs on every assembled feed before the Pages artifact is
+  uploaded.
+- `scripts/verify-staging.sh` tests both refusals on every PR.
 
 ## Expiry alarm (independent from re-signing)
 
@@ -214,11 +236,13 @@ workflow would go silent too.
 - **Staging alarm:** the external nightly e2e verifier journey (running outside
   this repository) checks the published staging feed with
   [`scripts/check-feed-freshness.sh`](scripts/check-feed-freshness.sh),
-  asserting at least **72 hours (3 days)** remaining on online roles
-  (`timestamp.json`, `<N>.snapshot.json`) and **14 days** remaining on offline
-  roles (`<N>.targets.json`, `revocations.json`, `<N>.root.json`). With a
-  7-day timestamp re-signed daily, 4 consecutive missed runs trip the alarm
-  while leaving 3 full days to recover before verifiers report the feed stale.
+  asserting at least **12 hours** remaining on `timestamp.json` (and no more
+  than 48 hours), at least **72 hours (3 days)** remaining on
+  `<N>.snapshot.json`, and **14 days** remaining on offline roles
+  (`<N>.targets.json`, `revocations.json`, `<N>.root.json`). With a 2-day
+  timestamp re-signed twice daily, an on-time feed has 36 hours or more left.
+  One missed run leaves about 24 hours; two missed runs in a row trip the alarm
+  about 12 hours before verifiers report the feed stale.
 
 ## Idle public repository behavior (60-day rule)
 
@@ -261,7 +285,7 @@ Data-plane `NetworkPolicy` rules match CIDRs only (`updater_feed_cidrs` in
 - **Keeping CIDRs current:** a dedicated `check-egress-cidrs` job in
   `.github/workflows/resign-staging.yml` compares the sorted `pages` CIDR array
   from `https://api.github.com/meta` against `staging/egress-cidrs.json` on
-  every daily run and fails visibly on drift without blocking the Pages deploy.
+  every scheduled run and fails visibly on drift without blocking the Pages deploy.
   Operators review the diff and update `staging/egress-cidrs.json` plus cluster
   `updater_feed_cidrs` Terraform inputs via pull request — egress policies are
   never mutated without review.
