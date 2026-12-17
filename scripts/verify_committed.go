@@ -175,10 +175,11 @@ func verifyStatefulUpgrade(prevDir, nextDir, pinnedPath, channelStr string, minS
 		Now:            func() time.Time { return prevNow },
 	})
 	if reason, ok := releasetrust.ReasonOf(err); ok && reason == releasetrust.ReasonHeld {
-		// A held latest release is a normal live feed: its metadata verified, so
-		// the returned state is what a client that polled it has stored.
+		// A held latest release is a normal live feed, and its metadata verified.
+		// The state returned with the refusal lacks the newest release that clients
+		// saw before the hold. Without it a sequence rollback would pass here.
 		fmt.Printf("Previous live feed verified (latest release held): %v\n", err)
-		err = nil
+		prevRes.State.LastSeenSequence, prevRes.State.LastSeenDigest, err = newestRelease(prevRes.State.Targets, ch)
 	}
 	if err != nil {
 		if prevExpired {
@@ -216,6 +217,34 @@ func verifyStatefulUpgrade(prevDir, nextDir, pinnedPath, channelStr string, minS
 	fmt.Printf("Stateful %s verified: channel=%s version=%s seq=%d root=v%d warnings=%d\n",
 		mode, nextRes.Manifest.Channel, nextRes.Manifest.Version, nextRes.Manifest.Sequence, nextRes.RootVersion, len(nextRes.Warnings))
 	return nil
+}
+
+// newestRelease returns the highest release sequence on a channel, and its
+// manifest digest, from verified targets metadata.
+func newestRelease(targetsRaw []byte, channel release.Channel) (int64, release.Digest, error) {
+	targetsMeta, err := metadata.Targets().FromBytes(targetsRaw)
+	if err != nil {
+		return 0, "", fmt.Errorf("parse targets: %w", err)
+	}
+	var sequence int64
+	var digest release.Digest
+	for p, tf := range targetsMeta.Signed.Targets {
+		if tf == nil || tf.Custom == nil {
+			return 0, "", fmt.Errorf("target %s: missing target custom metadata", p)
+		}
+		custom, err := release.ParseTargetCustom(*tf.Custom)
+		if err != nil {
+			return 0, "", fmt.Errorf("target %s: %w", p, err)
+		}
+		if custom.Channel == channel && custom.Sequence > sequence {
+			sequence = custom.Sequence
+			digest = release.Digest("sha256:" + hex.EncodeToString(tf.Hashes[release.HashSHA256]))
+		}
+	}
+	if sequence == 0 {
+		return 0, "", fmt.Errorf("no releases found on channel %q", channel)
+	}
+	return sequence, digest, nil
 }
 
 func verifyCommittedRepo(repoDir, pinnedPath, channelStr string, minSeq int64) error {
@@ -589,12 +618,29 @@ func validateHoldWindowPolicy(hold releasetrust.Hold, now time.Time, policy hold
 	return expiresAt, nil
 }
 
+// isExpiredOverlongHold reports whether a hold was issued for longer than
+// allowed and has expired. releasetrust.ParseHold refuses the long window before
+// anyone can see that the hold expired, and an expired hold must never block
+// publishing.
+func isExpiredOverlongHold(signed []byte, now time.Time) bool {
+	var hold releasetrust.Hold
+	if err := json.Unmarshal(signed, &hold); err != nil {
+		return false
+	}
+	issuedAt, issuedErr := time.Parse(time.RFC3339, hold.IssuedAt)
+	expires, expiresErr := time.Parse(time.RFC3339, hold.Expires)
+	return issuedErr == nil && expiresErr == nil && expires.Sub(issuedAt) > maxHoldDuration && !now.Before(expires)
+}
+
 func verifySignedHoldFile(filename string, raw []byte, root *metadata.Metadata[metadata.RootType], now time.Time, policy holdPolicy) (*verifiedHoldCandidate, bool, error) {
 	env, err := releasetrust.ParseSignedEnvelope(raw)
 	if err != nil {
 		return nil, false, fmt.Errorf("parse hold envelope %s: %w", filename, err)
 	}
 	hold, err := releasetrust.ParseHold(env.Signed)
+	if err != nil && isExpiredOverlongHold(env.Signed, now) {
+		return nil, false, nil
+	}
 	if err != nil {
 		return nil, false, fmt.Errorf("parse hold %s: %w", filename, err)
 	}
@@ -1327,12 +1373,17 @@ func verifyPublishedRevocationLists(feedDir string, latestSnapVer int64, listed 
 		return fmt.Errorf("%s does not match latest snapshot v%d: %w", revocationsMetaKey, latestSnapVer, err)
 	}
 
-	wanted := make(map[int64]bool)
+	// The newest snapshot that lists a version decides which bytes its copy has.
+	newestListing := make(map[int64]int64)
+	for snapVer, entry := range listed {
+		if entry != nil {
+			newestListing[entry.Version] = max(newestListing[entry.Version], snapVer)
+		}
+	}
 	for snapVer, entry := range listed {
 		if entry == nil {
 			continue
 		}
-		wanted[entry.Version] = true
 		copyPath, ok := copies[entry.Version]
 		if !ok {
 			return fmt.Errorf("snapshot v%d lists %s v%d, but metadata/%d.%s is missing", snapVer, revocationsMetaKey, entry.Version, entry.Version, revocationsMetaKey)
@@ -1342,10 +1393,10 @@ func verifyPublishedRevocationLists(feedDir string, latestSnapVer int64, listed 
 			return fmt.Errorf("read metadata/%d.%s: %w", entry.Version, revocationsMetaKey, err)
 		}
 		err = checkMetaFileBytes(raw, entry)
-		if err != nil && snapVer != latestSnapVer && entry.Version == latest.Version {
+		if err != nil && snapVer != newestListing[entry.Version] {
 			// Only the signatures of this version changed (the CLI refuses other
-			// content under a published version). One path cannot hold both files,
-			// and the newest snapshot wins.
+			// content under a published version). One path cannot hold both files.
+			// Failing here would stop every later publish, so warn instead.
 			fmt.Printf("::warning::metadata/%d.%s was signed again without a new version; clients with a cached timestamp for snapshot v%d are refused until it expires from their cache: %v\n",
 				entry.Version, revocationsMetaKey, snapVer, err)
 			continue
@@ -1356,7 +1407,7 @@ func verifyPublishedRevocationLists(feedDir string, latestSnapVer int64, listed 
 	}
 	retained := make([]int64, 0, len(copies))
 	for v := range copies {
-		if !wanted[v] {
+		if _, ok := newestListing[v]; !ok {
 			return fmt.Errorf("orphan metadata/%d.%s is not listed by any published snapshot", v, revocationsMetaKey)
 		}
 		retained = append(retained, v)

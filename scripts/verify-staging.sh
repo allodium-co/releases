@@ -883,7 +883,33 @@ PY
     echo "ERROR: expired valid hold must not be copied into active staging holds" >&2
     exit 1
   fi
-  echo "OK: expired holds (valid or unknown signature) skipped without blocking publishing"
+
+  EPH_HOLDS_EXP_LONG="${TMP_DIR}/holds-expired-too-long"
+  mkdir -p "${EPH_HOLDS_EXP_LONG}/.github/workflows" "${EPH_HOLDS_EXP_LONG}/staging/holds"
+  cp "${REPO_ROOT}/.github/workflows/holds-publish.yml" "${EPH_HOLDS_EXP_LONG}/.github/workflows/holds-publish.yml"
+  (
+    cd "$DATAPLANE_DIR"
+    go run "${TMP_DIR}/sign_targets.go" \
+      sign-custom-hold \
+      "${EPH_HOLDS_EXP_LONG}/staging/holds/${LATEST_HEX}.json" \
+      "$LATEST_DIGEST" \
+      "expired hold over 7 days" \
+      "${KEYS_DIR}/t1.pem" \
+      -777600 \
+      691200
+  )
+  EXP_LONG_OUT="${TMP_DIR}/expired-long-out"
+  "${SCRIPT_DIR}/verify-holds.sh" \
+    --holds-dir "$EPH_HOLDS_EXP_LONG" \
+    --main-dir "$REPO_ROOT" \
+    --staging-dir "$EPH_REPO" \
+    --dataplane-dir "$DATAPLANE_DIR" \
+    --out-active-staging-holds "$EXP_LONG_OUT"
+  if find "$EXP_LONG_OUT" -maxdepth 1 -type f -name '*.json' | grep -q .; then
+    echo "ERROR: expired hold over 7 days must not be copied into active staging holds" >&2
+    exit 1
+  fi
+  echo "OK: expired holds (valid or unknown signature, or over 7 days) skipped without blocking publishing"
 
   # 14. --skip-invalid mode (cron/push/manual) skips invalid entries with ::error::
   #     while still publishing valid holds; strict mode (workflow_run) fails hard.
@@ -1680,7 +1706,7 @@ PY
       exit 1
     fi
   }
-  # resign_on <live-site-dir> <repo> <out-dir>: re-sign on top of a served feed.
+  # resign_on <live-site-dir> <repo> <out-dir> [args...]: re-sign on top of a served feed.
   resign_on() {
     local rc=0
     PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
@@ -1693,7 +1719,8 @@ PY
       --dataplane-dir "$DATAPLANE_DIR" \
       --online-key "${KEYS_DIR}/online.pem" \
       --live-feed-url "http://127.0.0.1:${PORT}/staging" \
-      --require-existing-live || rc=$?
+      --require-existing-live \
+      "${@:4}" || rc=$?
     kill "$HTTP_PID" 2>/dev/null || true
     wait "$HTTP_PID" 2>/dev/null || true
     HTTP_PID=""
@@ -1730,4 +1757,86 @@ PY
     exit 1
   fi
   echo "OK: snapshot lists revocations.json, its versioned copies follow snapshot retention, and older or missing lists are refused"
+
+  # 26. A list signed again under the same version still publishes, and so does
+  #     a newer list right after it, while a retained snapshot lists the old bytes.
+  EPH_REPO_LIST_RESIGNED="${TMP_DIR}/repo-list-signed-again"
+  cp -R "$EPH_REPO" "$EPH_REPO_LIST_RESIGNED"
+  "$CLI_BIN" sign revocations \
+    --repo "$EPH_REPO_LIST_RESIGNED" \
+    --key "file:${KEYS_DIR}/r3.pem" >/dev/null
+  if cmp -s "${EPH_REPO}/revocations.json" "${EPH_REPO_LIST_RESIGNED}/revocations.json"; then
+    echo "ERROR: expected the list signed again to have other bytes" >&2
+    exit 1
+  fi
+  EPH_REPO_LIST_RESIGNED_NEWER="${TMP_DIR}/repo-list-signed-again-newer"
+  cp -R "$EPH_REPO_LIST_RESIGNED" "$EPH_REPO_LIST_RESIGNED_NEWER"
+  "$CLI_BIN" root revoke \
+    --repo "$EPH_REPO_LIST_RESIGNED_NEWER" \
+    --refresh \
+    --sign-key "file:${KEYS_DIR}/r1.pem" \
+    --sign-key "file:${KEYS_DIR}/r2.pem" >/dev/null
+
+  for step in "out-recovered:${EPH_REPO_LIST_RESIGNED}:out-list-resigned-3:3:1:1" \
+              "out-list-resigned-3:${EPH_REPO_LIST_RESIGNED_NEWER}:out-list-resigned-4:4:2:1 2"; do
+    IFS=: read -r live_site list_repo out_name snap_ver list_ver copies <<<"$step"
+    RESIGNED_LOG="$(resign_on "${TMP_DIR}/${live_site}" "$list_repo" "${TMP_DIR}/${out_name}" 2>&1)" || {
+      printf '%s\n' "$RESIGNED_LOG" >&2
+      echo "ERROR: ${out_name}: a list signed again under the same version must not stop publishing" >&2
+      exit 1
+    }
+    if [[ "$RESIGNED_LOG" != *"::warning::metadata/1.revocations.json was signed again without a new version"* ]]; then
+      echo "ERROR: ${out_name}: expected a warning about the list signed again without a new version" >&2
+      exit 1
+    fi
+    assert_revocations_published "${TMP_DIR}/${out_name}" "$snap_ver" "$list_ver" "$copies"
+  done
+  echo "OK: a list signed again under the same version, and a newer list right after it, both published with a warning"
+
+  # 27. Dropping the newest release while it is held is a sequence rollback for
+  #     clients that saw it before the hold, so it is refused.
+  EPH_REPO_FOUR="${TMP_DIR}/repo-four-releases"
+  cp -R "$EPH_REPO" "$EPH_REPO_FOUR"
+  jq '.version = "0.0.1-staging.4" | .sequence = 4' \
+    "${REPO_ROOT}/staging/targets/releases/stable/0.0.1-staging.3.json" > "${TMP_DIR}/0.0.1-staging.4.json"
+  "$CLI_BIN" add-release --repo "$EPH_REPO_FOUR" --manifest "${TMP_DIR}/0.0.1-staging.4.json" >/dev/null
+  EPH_REPO_DROPPED="${TMP_DIR}/repo-dropped-newest"
+  cp -R "$EPH_REPO_FOUR" "$EPH_REPO_DROPPED"
+  jq '.signed.version = 5 | del(.signed.targets["releases/stable/0.0.1-staging.4.json"])' \
+    "${EPH_REPO_FOUR}/metadata/4.targets.json" > "${EPH_REPO_DROPPED}/metadata/5.targets.json"
+  FOUR_HEX="$(jq -r '.signed.targets["releases/stable/0.0.1-staging.4.json"].hashes.sha256' "${EPH_REPO_FOUR}/metadata/4.targets.json")"
+  mkdir -p "${TMP_DIR}/holds-four/staging/holds"
+  (
+    cd "$DATAPLANE_DIR"
+    for targets_file in "${EPH_REPO_FOUR}/metadata/4.targets.json" "${EPH_REPO_DROPPED}/metadata/5.targets.json"; do
+      go run "${TMP_DIR}/sign_targets.go" targets "$targets_file" "${KEYS_DIR}/t1.pem" "${KEYS_DIR}/t2.pem"
+    done
+    go run "${TMP_DIR}/sign_targets.go" \
+      sign-raw-hold \
+      "${TMP_DIR}/holds-four/staging/holds/${FOUR_HEX}.json" \
+      "sha256:${FOUR_HEX}" \
+      "hold on the newest release" \
+      "${KEYS_DIR}/t1.pem"
+  )
+  cp "${EPH_REPO_FOUR}/metadata/4.targets.json" "${EPH_REPO_FOUR}/metadata/targets.json"
+  cp "${EPH_REPO_FOUR}/metadata/4.targets.json" "${EPH_REPO_DROPPED}/metadata/4.targets.json"
+  cp "${EPH_REPO_DROPPED}/metadata/5.targets.json" "${EPH_REPO_DROPPED}/metadata/targets.json"
+  resign_on "${TMP_DIR}/out-recovered" "$EPH_REPO_FOUR" "${TMP_DIR}/out-four"
+  resign_on "${TMP_DIR}/out-four" "$EPH_REPO_FOUR" "${TMP_DIR}/out-four-held" --holds-dir "${TMP_DIR}/holds-four"
+  if [[ ! -f "${TMP_DIR}/out-four-held/staging/holds/${FOUR_HEX}.json" ]]; then
+    echo "ERROR: expected the hold on the newest release to be published" >&2
+    exit 1
+  fi
+  for live_site in out-four out-four-held; do
+    if DROPPED_LOG="$(resign_on "${TMP_DIR}/${live_site}" "$EPH_REPO_DROPPED" "${TMP_DIR}/out-should-fail-dropped" 2>&1)"; then
+      echo "ERROR: resign-staging.sh must refuse to drop the newest release (live feed ${live_site})" >&2
+      exit 1
+    fi
+    if [[ "$DROPPED_LOG" != *"channel max sequence 3 is below floor 4"* ]]; then
+      printf '%s\n' "$DROPPED_LOG" >&2
+      echo "ERROR: dropping the newest release was refused for the wrong reason (live feed ${live_site})" >&2
+      exit 1
+    fi
+  done
+  echo "OK: dropping the newest release is refused, held or not"
 fi
