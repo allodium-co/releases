@@ -2,17 +2,17 @@
 	"signatures": [
 		{
 			"keyid": "7057da52874db3de851b56a3b5f6e1ed0b38e54b5f0cd408bafeb51a8883a7d6",
-			"sig": "3045022100c8fb5165088691af01473bbbeb9fdbc1c2b3ee77c02ee10ed04f15600c48133b022010dd96cfe70419d0a2715a415741db5e4804c53eaf8904f108f2298d82e36c42"
+			"sig": "30450220692111ef81415645fe8293660178a2416260f71301e6544e5bd43293b9c8fbb0022100a0e0cfc913d0be95195d39332827dc634f9f9788bfaf3b75f603c10d1aa05f24"
 		},
 		{
 			"keyid": "6230c7c228741432e26e203ec47833f1d5a1f2c79a185786cf96427ba05d24f7",
-			"sig": "304502205fb445bac1ed489ff69f4419718e9da74eb75ade30996ee01e973d785ac7231d022100ee37b2092ed1ca6e94502d13d9db643db32a42b04a6b538aa6c386383f1a18e6"
+			"sig": "3046022100a52b9e4b7a32192792f6d6977dd91edecdf8dcf821ef5526c83449d54cb0026d022100d788e515cbf788e4b0986879bcd0c13b547ee5d4f95b8b17b8f62565f397c7d3"
 		}
 	],
 	"signed": {
 		"_type": "root",
 		"consistent_snapshot": true,
-		"expires": "2027-12-14T08:00:26Z",
+		"expires": "2027-12-17T16:31:13Z",
 		"keys": {
 			"4c1ae5ce764d02f6bfa1369323f5ce9639ac24b093dff1e80fca1ba63048c3bb": {
 				"keytype": "ecdsa",
@@ -95,7 +95,8 @@
 			}
 		},
 		"spec_version": "1.0.37",
-		"version": 1,
+		"version": 2,
+		"x-allodium-environment": "staging",
 		"x-allodium-sigsum": {
 			"mode": "warn"
 		}
