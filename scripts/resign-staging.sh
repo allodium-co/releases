@@ -105,39 +105,44 @@ mkdir -p "$LIVE_HOLDS_DIR"
 
 OLD_SNAP_VER=""
 OLD_INDEX_VER=""
+OLD_REV_VER=""
 PREV_PREV_VER=""
 PREV_PREV_INDEX_VER=""
+PREV_PREV_REV_VER=""
 LIVE_ROOT_VER=0
 HAS_LIVE_FEED=0
 HAS_LIVE_HOLDS_INDEX=0
+HAS_LIVE_REVOCATIONS=0
 HAS_PREV_PREV_SNAP=0
 HAS_PREV_PREV_HOLDS_INDEX=0
+HAS_PREV_PREV_REVOCATIONS=0
 CACHE_BUST="$(date -u +%s)-$$"
 
 verify_meta_file_matches_snapshot() {
   local snap_path="$1"
   local file_path="$2"
   local expected_ver="$3"
-  python3 - "$snap_path" "$file_path" "$expected_ver" <<'PY'
+  local meta_key="$4"
+  python3 - "$snap_path" "$file_path" "$expected_ver" "$meta_key" <<'PY'
 import hashlib, json, sys
 
-snap_path, file_path, expected_ver = sys.argv[1], sys.argv[2], int(sys.argv[3])
+snap_path, file_path, expected_ver, key = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
 snap = json.load(open(snap_path, "r", encoding="utf-8"))
-meta = (snap.get("signed", {}).get("meta", {}) or {}).get("holds-index.json")
+meta = (snap.get("signed", {}).get("meta", {}) or {}).get(key)
 if not isinstance(meta, dict):
-    sys.exit("snapshot missing holds-index.json meta entry")
+    sys.exit(f"snapshot missing {key} meta entry")
 if meta.get("version") != expected_ver:
-    sys.exit(f"holds-index.json version mismatch: got {meta.get('version')}, want {expected_ver}")
+    sys.exit(f"{key} version mismatch: got {meta.get('version')}, want {expected_ver}")
 want_len = meta.get("length")
 want_sha = (meta.get("hashes") or {}).get("sha256", "")
 raw = open(file_path, "rb").read()
 if len(raw) != want_len:
-    sys.exit(f"holds-index.json length mismatch: got {len(raw)}, want {want_len}")
+    sys.exit(f"{key} length mismatch: got {len(raw)}, want {want_len}")
 got_sha = hashlib.sha256(raw).hexdigest()
 if got_sha != want_sha:
-    sys.exit(f"holds-index.json sha256 mismatch: got {got_sha}, want {want_sha}")
+    sys.exit(f"{key} sha256 mismatch: got {got_sha}, want {want_sha}")
 doc = json.loads(raw.decode("utf-8"))
-if not isinstance(doc, dict) or doc.get("schema") != 1 or not isinstance(doc.get("holds"), dict):
+if key == "holds-index.json" and (not isinstance(doc, dict) or doc.get("schema") != 1 or not isinstance(doc.get("holds"), dict)):
     sys.exit("holds-index.json has invalid schema or holds map")
 PY
 }
@@ -221,9 +226,32 @@ if [[ -n "$LIVE_FEED_URL" ]]; then
         echo "ERROR: live snapshot v${OLD_SNAP_VER} lists holds-index.json v${OLD_INDEX_VER}, but fetching metadata/${OLD_INDEX_VER}.holds-index.json returned HTTP ${IDX_CODE}" >&2
         exit 1
       fi
-      verify_meta_file_matches_snapshot "${WORK_TMP}/live-snapshot.json" "${WORK_TMP}/live-holds-index.json" "$OLD_INDEX_VER"
+      verify_meta_file_matches_snapshot "${WORK_TMP}/live-snapshot.json" "${WORK_TMP}/live-holds-index.json" "$OLD_INDEX_VER" holds-index.json
       HAS_LIVE_HOLDS_INDEX=1
       echo "    Found live holds-index v${OLD_INDEX_VER}"
+    fi
+
+    # Keep the revocation list copy that the live snapshot lists: clients with a
+    # cached timestamp still need it, and `sign snapshot` compares against it.
+    OLD_REV_VER="$(jq -r '.signed.meta["revocations.json"].version // empty' "${WORK_TMP}/live-snapshot.json")"
+    if [[ -n "$OLD_REV_VER" ]]; then
+      if [[ ! "$OLD_REV_VER" =~ ^[0-9]+$ ]]; then
+        echo "ERROR: live snapshot v${OLD_SNAP_VER} has invalid revocations.json version '${OLD_REV_VER}'" >&2
+        exit 1
+      fi
+      REV_CODE="$(curl -sSL --max-time 20 \
+        -H 'Cache-Control: no-cache' \
+        -H 'Pragma: no-cache' \
+        -o "${WORK_TMP}/live-revocations.json" \
+        -w '%{http_code}' \
+        "${LIVE_FEED_URL}/metadata/${OLD_REV_VER}.revocations.json?_cb=${CACHE_BUST}")"
+      if [[ "$REV_CODE" != "200" ]]; then
+        echo "ERROR: live snapshot v${OLD_SNAP_VER} lists revocations.json v${OLD_REV_VER}, but fetching metadata/${OLD_REV_VER}.revocations.json returned HTTP ${REV_CODE}" >&2
+        exit 1
+      fi
+      verify_meta_file_matches_snapshot "${WORK_TMP}/live-snapshot.json" "${WORK_TMP}/live-revocations.json" "$OLD_REV_VER" revocations.json
+      HAS_LIVE_REVOCATIONS=1
+      echo "    Found live revocations v${OLD_REV_VER}"
     fi
 
     # Also retain one earlier snapshot and matching holds-index (N-2) when
@@ -252,7 +280,7 @@ if [[ -n "$LIVE_FEED_URL" ]]; then
             -w '%{http_code}' \
             "${LIVE_FEED_URL}/metadata/${PREV_PREV_INDEX_VER}.holds-index.json?_cb=${CACHE_BUST}" || true)"
           if [[ "$PREV_PREV_IDX_CODE" == "200" ]]; then
-            verify_meta_file_matches_snapshot "${WORK_TMP}/prev-prev-snapshot.json" "${WORK_TMP}/prev-prev-holds-index.json" "$PREV_PREV_INDEX_VER"
+            verify_meta_file_matches_snapshot "${WORK_TMP}/prev-prev-snapshot.json" "${WORK_TMP}/prev-prev-holds-index.json" "$PREV_PREV_INDEX_VER" holds-index.json
             HAS_PREV_PREV_SNAP=1
             HAS_PREV_PREV_HOLDS_INDEX=1
           elif [[ "$PREV_PREV_IDX_CODE" == "404" ]]; then
@@ -265,6 +293,34 @@ if [[ -n "$LIVE_FEED_URL" ]]; then
       elif [[ "$PREV_PREV_CODE" != "404" ]]; then
         echo "ERROR: failed to fetch N-2 metadata/${PREV_PREV_VER}.snapshot.json (HTTP ${PREV_PREV_CODE}); refusing to drop N-2 retention" >&2
         exit 1
+      fi
+
+      # The N-2 snapshot may list an older revocation list than the live one.
+      if [[ "$HAS_PREV_PREV_SNAP" == "1" ]]; then
+        PREV_PREV_REV_VER="$(jq -r '.signed.meta["revocations.json"].version // empty' "${WORK_TMP}/prev-prev-snapshot.json")"
+        if [[ -n "$PREV_PREV_REV_VER" && ! "$PREV_PREV_REV_VER" =~ ^[0-9]+$ ]]; then
+          echo "ERROR: live N-2 snapshot v${PREV_PREV_VER} has invalid revocations.json version '${PREV_PREV_REV_VER}'" >&2
+          exit 1
+        fi
+        if [[ -n "$PREV_PREV_REV_VER" && "$PREV_PREV_REV_VER" != "$OLD_REV_VER" ]]; then
+          PREV_PREV_REV_CODE="$(curl -sSL --max-time 20 \
+            -H 'Cache-Control: no-cache' \
+            -H 'Pragma: no-cache' \
+            -o "${WORK_TMP}/prev-prev-revocations.json" \
+            -w '%{http_code}' \
+            "${LIVE_FEED_URL}/metadata/${PREV_PREV_REV_VER}.revocations.json?_cb=${CACHE_BUST}" || true)"
+          if [[ "$PREV_PREV_REV_CODE" == "200" ]]; then
+            verify_meta_file_matches_snapshot "${WORK_TMP}/prev-prev-snapshot.json" "${WORK_TMP}/prev-prev-revocations.json" "$PREV_PREV_REV_VER" revocations.json
+            HAS_PREV_PREV_REVOCATIONS=1
+          elif [[ "$PREV_PREV_REV_CODE" == "404" ]]; then
+            echo "::warning::Skipping N-2 snapshot v${PREV_PREV_VER} retention because metadata/${PREV_PREV_REV_VER}.revocations.json returned HTTP 404" >&2
+            HAS_PREV_PREV_SNAP=0
+            HAS_PREV_PREV_HOLDS_INDEX=0
+          else
+            echo "ERROR: failed to fetch N-2 metadata/${PREV_PREV_REV_VER}.revocations.json (HTTP ${PREV_PREV_REV_CODE}); refusing to drop N-2 retention" >&2
+            exit 1
+          fi
+        fi
       fi
     fi
 
@@ -411,7 +467,8 @@ rm -f "${OUT_DIR}/staging/metadata/timestamp.json" \
       "${OUT_DIR}/staging/metadata/snapshot.json" \
       "${OUT_DIR}/staging/metadata/"*.snapshot.json \
       "${OUT_DIR}/staging/metadata/holds-index.json" \
-      "${OUT_DIR}/staging/metadata/"*.holds-index.json
+      "${OUT_DIR}/staging/metadata/"*.holds-index.json \
+      "${OUT_DIR}/staging/metadata/"*.revocations.json
 rm -rf "${OUT_DIR}/staging/holds" "${OUT_DIR}/staging/hold-lifts"
 
 # Disable Jekyll so GitHub Pages serves static JSON and hashed filenames verbatim.
@@ -438,10 +495,16 @@ if [[ "$HAS_LIVE_FEED" == "1" ]]; then
   if [[ "$HAS_LIVE_HOLDS_INDEX" == "1" ]]; then
     cp "${WORK_TMP}/live-holds-index.json" "${OUT_DIR}/staging/metadata/${OLD_INDEX_VER}.holds-index.json"
   fi
+  if [[ "$HAS_LIVE_REVOCATIONS" == "1" ]]; then
+    cp "${WORK_TMP}/live-revocations.json" "${OUT_DIR}/staging/metadata/${OLD_REV_VER}.revocations.json"
+  fi
   if [[ "$HAS_PREV_PREV_SNAP" == "1" ]]; then
     cp "${WORK_TMP}/prev-prev-snapshot.json" "${OUT_DIR}/staging/metadata/${PREV_PREV_VER}.snapshot.json"
     if [[ "$HAS_PREV_PREV_HOLDS_INDEX" == "1" ]]; then
       cp "${WORK_TMP}/prev-prev-holds-index.json" "${OUT_DIR}/staging/metadata/${PREV_PREV_INDEX_VER}.holds-index.json"
+    fi
+    if [[ "$HAS_PREV_PREV_REVOCATIONS" == "1" ]]; then
+      cp "${WORK_TMP}/prev-prev-revocations.json" "${OUT_DIR}/staging/metadata/${PREV_PREV_REV_VER}.revocations.json"
     fi
   fi
 
@@ -453,6 +516,15 @@ if [[ "$HAS_LIVE_FEED" == "1" ]]; then
     PREV_FEED_DIR="${WORK_TMP}/prev-feed"
     mkdir -p "$PREV_FEED_DIR"
     cp -R "${OUT_DIR}/staging/." "${PREV_FEED_DIR}/"
+    if [[ "$HAS_LIVE_REVOCATIONS" == "1" ]]; then
+      cp "${WORK_TMP}/live-revocations.json" "${PREV_FEED_DIR}/revocations.json"
+    fi
+    # A listed hold without its file counts as held with no way to tell why, so
+    # the copy needs the live hold files too.
+    if (( LIVE_HOLD_COUNT > 0 )); then
+      mkdir -p "${PREV_FEED_DIR}/holds"
+      cp "${LIVE_HOLDS_DIR}/"*.json "${PREV_FEED_DIR}/holds/"
+    fi
     if (( LIVE_ROOT_VER > 0 )); then
       for rf in "${PREV_FEED_DIR}/metadata/"*.root.json; do
         [[ -e "$rf" ]] || continue
@@ -525,6 +597,7 @@ if [[ -n "$OUT_VERSION_FILE" ]]; then
   printf '%s\n' "$NEW_TS_VER" > "$OUT_VERSION_FILE"
 fi
 echo "    Retained snapshot files: $(find "${OUT_DIR}/staging/metadata" -maxdepth 1 -name '*.snapshot.json' -exec basename {} \; | sort | tr '\n' ' ')"
+echo "    Retained revocation list files: $(find "${OUT_DIR}/staging/metadata" -maxdepth 1 -name '*.revocations.json' -exec basename {} \; | sort | tr '\n' ' ')"
 echo "    Retained holds-index files: $(find "${OUT_DIR}/staging/metadata" -maxdepth 1 -name '*.holds-index.json' -exec basename {} \; | sort | tr '\n' ' ')"
 
 echo "==> Verifying assembled staging feed with allodium-release verify"
@@ -533,7 +606,7 @@ echo "==> Verifying assembled staging feed with allodium-release verify"
   --pinned-root "${OUT_DIR}/staging/metadata/1.root.json" \
   --min-sequence 1
 
-echo "==> Verifying published holds index and retained snapshot/index alignment"
+echo "==> Verifying published holds index, revocation list, and retained snapshot alignment"
 VERIFY_TMP="$(mktemp -d "${DATAPLANE_DIR}/.verify_holds_index.XXXXXX")"
 cp "${SCRIPT_DIR}/verify_committed.go" "${VERIFY_TMP}/main.go"
 (
@@ -570,6 +643,17 @@ if [[ "$VERIFY_RC" -ne 0 ]]; then
     rm -rf "$UNHELD_DIR"
     cp -R "${OUT_DIR}/staging" "$UNHELD_DIR"
     rm -rf "${UNHELD_DIR}/holds"
+    # The verifier treats a hold that the snapshot lists but the feed lacks as
+    # held. Sign this throwaway copy again so its snapshot lists no holds. It is
+    # never published.
+    "$CLI_BIN" sign snapshot \
+      --repo "$UNHELD_DIR" \
+      --key "file:${ONLINE_KEY}" \
+      --expires-days "$SNAPSHOT_EXPIRES_DAYS" >/dev/null
+    "$CLI_BIN" sign timestamp \
+      --repo "$UNHELD_DIR" \
+      --key "file:${ONLINE_KEY}" \
+      --expires-days "$TIMESTAMP_EXPIRES_DAYS" >/dev/null
     "$VERIFIER_BIN" verify \
       --feed-dir "$UNHELD_DIR" \
       --pinned-root "${UNHELD_DIR}/metadata/1.root.json" \

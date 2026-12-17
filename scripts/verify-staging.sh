@@ -41,8 +41,8 @@ if [[ -e "${REPO_ROOT}/staging/holds" || -L "${REPO_ROOT}/staging/holds" ]]; the
   exit 1
 fi
 
-if find "${REPO_ROOT}/staging/metadata" -maxdepth 1 \( -name 'timestamp.json' -o -name 'snapshot.json' -o -name '*.snapshot.json' -o -name 'holds-index.json' -o -name '*.holds-index.json' \) | grep -q .; then
-  echo "ERROR: online metadata (timestamp.json / snapshot.json / holds-index.json) must not be committed in staging/metadata/" >&2
+if find "${REPO_ROOT}/staging/metadata" -maxdepth 1 \( -name 'timestamp.json' -o -name 'snapshot.json' -o -name '*.snapshot.json' -o -name 'holds-index.json' -o -name '*.holds-index.json' -o -name '*revocations.json' \) | grep -q .; then
+  echo "ERROR: online metadata (timestamp.json / snapshot.json / holds-index.json / <N>.revocations.json) must not be committed in staging/metadata/" >&2
   exit 1
 fi
 
@@ -122,6 +122,7 @@ if [[ "$RUN_EPHEMERAL_E2E" == "1" ]]; then
     --snapshot-key "pub:${KEYS_DIR}/online.pub.pem" \
     --timestamp-key "pub:${KEYS_DIR}/online.pub.pem" \
     --sigsum-mode warn \
+    --environment staging \
     --sign-key "file:${KEYS_DIR}/r1.pem" \
     --sign-key "file:${KEYS_DIR}/r2.pem" >/dev/null
 
@@ -1325,6 +1326,14 @@ EOF
     exit 1
   fi
 
+  EPH_REPO_WITH_REV_COPY="${TMP_DIR}/repo-committed-revocations-copy"
+  cp -R "$EPH_REPO" "$EPH_REPO_WITH_REV_COPY"
+  cp "${EPH_REPO_WITH_REV_COPY}/revocations.json" "${EPH_REPO_WITH_REV_COPY}/metadata/1.revocations.json"
+  if (cd "$DATAPLANE_DIR" && CGO_ENABLED=0 go run "./$(basename "$VERIFY_TMP")" -repo "$EPH_REPO_WITH_REV_COPY" -channel stable -min-sequence 1 >/dev/null 2>&1); then
+    echo "ERROR: verify_committed.go must reject committed metadata/<N>.revocations.json on main" >&2
+    exit 1
+  fi
+
   # Valid lift on main passes verify_committed.go.
   (cd "$DATAPLANE_DIR" && CGO_ENABLED=0 go run "./$(basename "$VERIFY_TMP")" -repo "$EPH_REPO_MATCH_LIFT" -channel stable -min-sequence 1 >/dev/null)
 
@@ -1375,7 +1384,7 @@ EOF
   # 21. Published holds-index verification catches missing/extra holds, index tampering,
   #     missing retained N-1 index, bad retained snapshot signature, unexpected unversioned index,
   #     and missing/mismatched indexed live holds.
-  for tamper_case in missing-hold extra-hold tampered-index missing-prev-index bad-prev-snap-sig unversioned-index; do
+  for tamper_case in missing-hold extra-hold tampered-index missing-prev-index bad-prev-snap-sig unversioned-index missing-revocations-copy tampered-revocations-copy orphan-revocations-copy other-served-revocations; do
     BAD_FEED="${TMP_DIR}/feed-bad-${tamper_case}"
     cp -R "${TMP_DIR}/out-held/staging" "$BAD_FEED"
     case "$tamper_case" in
@@ -1397,6 +1406,18 @@ EOF
         ;;
       unversioned-index)
         cp "${BAD_FEED}/metadata/3.holds-index.json" "${BAD_FEED}/metadata/holds-index.json"
+        ;;
+      missing-revocations-copy)
+        rm "${BAD_FEED}/metadata/1.revocations.json"
+        ;;
+      tampered-revocations-copy)
+        printf '\n' >> "${BAD_FEED}/metadata/1.revocations.json"
+        ;;
+      orphan-revocations-copy)
+        cp "${BAD_FEED}/metadata/1.revocations.json" "${BAD_FEED}/metadata/9.revocations.json"
+        ;;
+      other-served-revocations)
+        printf '\n' >> "${BAD_FEED}/revocations.json"
         ;;
     esac
     if (cd "$DATAPLANE_DIR" && CGO_ENABLED=0 go run "./$(basename "$VERIFY_TMP")" -verify-holds-index "$BAD_FEED" -pinned-root "${BAD_FEED}/metadata/1.root.json" >/dev/null 2>&1); then
@@ -1637,4 +1658,76 @@ PY
     exit 1
   fi
   echo "OK: hold expiring between verify-holds and sign snapshot was pruned cleanly and publish succeeded"
+
+  # 25. The snapshot lists the revocation list, and a list copy stays published
+  #     as long as a retained snapshot (N, N-1, N-2) lists it.
+  assert_revocations_published() {
+    # assert_revocations_published <out-dir> <snapshot-ver> <list-ver> <all published list versions>
+    local feed="$1/staging" snap_ver="$2" list_ver="$3" want_copies="$4"
+    local got_ver got_copies
+    got_ver="$(jq -r '.signed.meta["revocations.json"].version // empty' "${feed}/metadata/${snap_ver}.snapshot.json")"
+    if [[ "$got_ver" != "$list_ver" ]]; then
+      echo "ERROR: snapshot v${snap_ver} lists revocations.json v'${got_ver}', want v${list_ver}" >&2
+      exit 1
+    fi
+    if ! cmp -s "${feed}/revocations.json" "${feed}/metadata/${list_ver}.revocations.json"; then
+      echo "ERROR: metadata/${list_ver}.revocations.json differs from revocations.json" >&2
+      exit 1
+    fi
+    got_copies="$(find "${feed}/metadata" -maxdepth 1 -name '*.revocations.json' -exec basename {} .revocations.json \; | sort -n | tr '\n' ' ')"
+    if [[ "$got_copies" != "${want_copies} " ]]; then
+      echo "ERROR: snapshot v${snap_ver}: published revocation list copies '${got_copies}', want '${want_copies} '" >&2
+      exit 1
+    fi
+  }
+  # resign_on <live-site-dir> <repo> <out-dir>: re-sign on top of a served feed.
+  resign_on() {
+    local rc=0
+    PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
+    python3 -m http.server "$PORT" --bind 127.0.0.1 --directory "$1" >/dev/null 2>&1 &
+    HTTP_PID=$!
+    sleep 1
+    "${SCRIPT_DIR}/resign-staging.sh" \
+      --staging-dir "$2" \
+      --out-dir "$3" \
+      --dataplane-dir "$DATAPLANE_DIR" \
+      --online-key "${KEYS_DIR}/online.pem" \
+      --live-feed-url "http://127.0.0.1:${PORT}/staging" \
+      --require-existing-live || rc=$?
+    kill "$HTTP_PID" 2>/dev/null || true
+    wait "$HTTP_PID" 2>/dev/null || true
+    HTTP_PID=""
+    return "$rc"
+  }
+
+  assert_revocations_published "${TMP_DIR}/out-recovered" 2 1 "1"
+
+  EPH_REPO_REVOKED="${TMP_DIR}/repo-newer-revocations"
+  cp -R "$EPH_REPO" "$EPH_REPO_REVOKED"
+  "$CLI_BIN" root revoke \
+    --repo "$EPH_REPO_REVOKED" \
+    --refresh \
+    --sign-key "file:${KEYS_DIR}/r1.pem" \
+    --sign-key "file:${KEYS_DIR}/r2.pem" >/dev/null
+
+  resign_on "${TMP_DIR}/out-recovered" "$EPH_REPO_REVOKED" "${TMP_DIR}/out-revoked-3"
+  assert_revocations_published "${TMP_DIR}/out-revoked-3" 3 2 "1 2"
+  resign_on "${TMP_DIR}/out-revoked-3" "$EPH_REPO_REVOKED" "${TMP_DIR}/out-revoked-4"
+  assert_revocations_published "${TMP_DIR}/out-revoked-4" 4 2 "1 2"
+  resign_on "${TMP_DIR}/out-revoked-4" "$EPH_REPO_REVOKED" "${TMP_DIR}/out-revoked-5"
+  assert_revocations_published "${TMP_DIR}/out-revoked-5" 5 2 "2"
+
+  # An older list than the live one, and a live feed without the copy its
+  # snapshot lists, are both refused.
+  if resign_on "${TMP_DIR}/out-revoked-5" "$EPH_REPO" "${TMP_DIR}/out-should-fail-older-list" >/dev/null 2>&1; then
+    echo "ERROR: resign-staging.sh must refuse a revocations.json older than the one the live snapshot lists" >&2
+    exit 1
+  fi
+  cp -R "${TMP_DIR}/out-revoked-5" "${TMP_DIR}/site-missing-list-copy"
+  rm "${TMP_DIR}/site-missing-list-copy/staging/metadata/2.revocations.json"
+  if resign_on "${TMP_DIR}/site-missing-list-copy" "$EPH_REPO_REVOKED" "${TMP_DIR}/out-should-fail-missing-list" >/dev/null 2>&1; then
+    echo "ERROR: resign-staging.sh must fail closed when the live feed lacks the revocation list copy its snapshot lists" >&2
+    exit 1
+  fi
+  echo "OK: snapshot lists revocations.json, its versioned copies follow snapshot retention, and older or missing lists are refused"
 fi

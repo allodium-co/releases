@@ -32,6 +32,8 @@ const (
 	maxHoldDuration   = 7 * 24 * time.Hour
 	maxHoldClockSkew  = 5 * time.Minute
 	holdsIndexMetaKey = "holds-index.json"
+
+	revocationsMetaKey = releasetrust.RevocationsPath
 )
 
 var (
@@ -169,9 +171,15 @@ func verifyStatefulUpgrade(prevDir, nextDir, pinnedPath, channelStr string, minS
 		PinnedRoot:     pinnedRoot,
 		MinSequence:    minSeq,
 		Channel:        ch,
-		RunningUpdater: release.CurrentSchemaVersion,
+		RunningUpdater: releasetrust.UpdaterVersion,
 		Now:            func() time.Time { return prevNow },
 	})
+	if reason, ok := releasetrust.ReasonOf(err); ok && reason == releasetrust.ReasonHeld {
+		// A held latest release is a normal live feed: its metadata verified, so
+		// the returned state is what a client that polled it has stored.
+		fmt.Printf("Previous live feed verified (latest release held): %v\n", err)
+		err = nil
+	}
 	if err != nil {
 		if prevExpired {
 			fmt.Printf("::warning::Skipping stateful upgrade check during expired-feed recovery because prior live feed could not be verified at %s: %v\n",
@@ -185,7 +193,7 @@ func verifyStatefulUpgrade(prevDir, nextDir, pinnedPath, channelStr string, minS
 		PinnedRoot:     pinnedRoot,
 		MinSequence:    minSeq,
 		Channel:        ch,
-		RunningUpdater: release.CurrentSchemaVersion,
+		RunningUpdater: releasetrust.UpdaterVersion,
 		State:          prevRes.State,
 		Now:            func() time.Time { return now },
 	})
@@ -526,7 +534,9 @@ func rejectCommittedOnlineMetadata(metaDir string) error {
 			name == "snapshot.json" ||
 			strings.HasSuffix(name, ".snapshot.json") ||
 			name == holdsIndexMetaKey ||
-			strings.HasSuffix(name, "."+holdsIndexMetaKey) {
+			strings.HasSuffix(name, "."+holdsIndexMetaKey) ||
+			name == revocationsMetaKey ||
+			strings.HasSuffix(name, "."+revocationsMetaKey) {
 			return fmt.Errorf("online metadata %q must not be committed on main", name)
 		}
 	}
@@ -595,12 +605,14 @@ func verifySignedHoldFile(filename string, raw []byte, root *metadata.Metadata[m
 	if filepath.Base(expectedPath) != filename {
 		return nil, false, fmt.Errorf("hold filename %q does not match digest %s", filename, hold.Digest)
 	}
-	active, err := hold.IsActive(now)
+	expires, err := time.Parse(time.RFC3339, hold.Expires)
 	if err != nil {
-		return nil, false, fmt.Errorf("hold %s active check: %w", filename, err)
+		return nil, false, fmt.Errorf("hold %s expires: %w", filename, err)
 	}
 	// An expired hold must never block publishing, regardless of its signature.
-	if !active {
+	// hold.IsActive is not used here: it also reports a hold issued in the future
+	// as inactive, and that one must be refused below, not skipped.
+	if !now.Before(expires) {
 		return nil, false, nil
 	}
 	expiresAt, err := validateHoldWindowPolicy(hold, now, policy)
@@ -1103,6 +1115,7 @@ func verifyPublishedHoldsIndex(feedDir, pinnedPath string) error {
 
 	snapshotVersions := make(map[int64]string)
 	indexVersions := make(map[int64]string)
+	revocationVersions := make(map[int64]string)
 	for _, entry := range entries {
 		if entry.IsDir() {
 			continue
@@ -1122,6 +1135,13 @@ func verifyPublishedHoldsIndex(feedDir, pinnedPath string) error {
 			}
 			indexVersions[v] = filepath.Join(metaDir, name)
 		}
+		if verStr, ok := strings.CutSuffix(name, "."+revocationsMetaKey); ok {
+			v, err := strconv.ParseInt(verStr, 10, 64)
+			if err != nil || v < 1 {
+				return fmt.Errorf("invalid versioned revocation list filename %q", name)
+			}
+			revocationVersions[v] = filepath.Join(metaDir, name)
+		}
 	}
 
 	if _, ok := snapshotVersions[latestSnapVer]; !ok {
@@ -1136,6 +1156,7 @@ func verifyPublishedHoldsIndex(feedDir, pinnedPath string) error {
 
 	verifiedIndexVers := make(map[int64]bool)
 	var latestIndex HoldsIndex
+	listedRevocations := make(map[int64]*metadata.MetaFiles)
 	for _, v := range sortedSnapVers {
 		snapRaw, err := os.ReadFile(snapshotVersions[v])
 		if err != nil {
@@ -1171,6 +1192,7 @@ func verifyPublishedHoldsIndex(feedDir, pinnedPath string) error {
 				return fmt.Errorf("verify retained snapshot v%d signature against committed root chain: %w", v, lastErr)
 			}
 		}
+		listedRevocations[v] = snapMeta.Signed.Meta[revocationsMetaKey]
 		idxMeta := snapMeta.Signed.Meta[holdsIndexMetaKey]
 		if idxMeta == nil {
 			if v == latestSnapVer {
@@ -1217,6 +1239,10 @@ func verifyPublishedHoldsIndex(feedDir, pinnedPath string) error {
 		if !verifiedIndexVers[v] {
 			return fmt.Errorf("orphan metadata/%d.%s has no matching snapshot listing %s", v, holdsIndexMetaKey, holdsIndexMetaKey)
 		}
+	}
+
+	if err := verifyPublishedRevocationLists(feedDir, latestSnapVer, listedRevocations, revocationVersions); err != nil {
+		return err
 	}
 
 	publishedHolds := make(map[release.Digest]release.Digest)
@@ -1282,6 +1308,73 @@ func verifyPublishedHoldsIndex(feedDir, pinnedPath string) error {
 	slices.Sort(retained)
 	fmt.Printf("Verified published holds index: snapshot=v%d index=metadata/%d.%s holds=%d retained_indexes=%v\n",
 		latestSnapVer, latestSnapVer, holdsIndexMetaKey, len(latestIndex.Holds), retained)
+	return nil
+}
+
+// verifyPublishedRevocationLists checks that every published snapshot that lists
+// revocations.json finds its versioned copy, that the newest snapshot lists the
+// served revocations.json, and that no copy is published that nothing lists.
+func verifyPublishedRevocationLists(feedDir string, latestSnapVer int64, listed map[int64]*metadata.MetaFiles, copies map[int64]string) error {
+	latest := listed[latestSnapVer]
+	if latest == nil {
+		return fmt.Errorf("latest snapshot v%d missing required %s meta entry (the entry can never be dropped once published)", latestSnapVer, revocationsMetaKey)
+	}
+	served, err := os.ReadFile(filepath.Join(feedDir, revocationsMetaKey))
+	if err != nil {
+		return fmt.Errorf("read %s: %w", revocationsMetaKey, err)
+	}
+	if err := checkMetaFileBytes(served, latest); err != nil {
+		return fmt.Errorf("%s does not match latest snapshot v%d: %w", revocationsMetaKey, latestSnapVer, err)
+	}
+
+	wanted := make(map[int64]bool)
+	for snapVer, entry := range listed {
+		if entry == nil {
+			continue
+		}
+		wanted[entry.Version] = true
+		copyPath, ok := copies[entry.Version]
+		if !ok {
+			return fmt.Errorf("snapshot v%d lists %s v%d, but metadata/%d.%s is missing", snapVer, revocationsMetaKey, entry.Version, entry.Version, revocationsMetaKey)
+		}
+		raw, err := os.ReadFile(copyPath)
+		if err != nil {
+			return fmt.Errorf("read metadata/%d.%s: %w", entry.Version, revocationsMetaKey, err)
+		}
+		err = checkMetaFileBytes(raw, entry)
+		if err != nil && snapVer != latestSnapVer && entry.Version == latest.Version {
+			// Only the signatures of this version changed (the CLI refuses other
+			// content under a published version). One path cannot hold both files,
+			// and the newest snapshot wins.
+			fmt.Printf("::warning::metadata/%d.%s was signed again without a new version; clients with a cached timestamp for snapshot v%d are refused until it expires from their cache: %v\n",
+				entry.Version, revocationsMetaKey, snapVer, err)
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("metadata/%d.%s does not match snapshot v%d: %w", entry.Version, revocationsMetaKey, snapVer, err)
+		}
+	}
+	retained := make([]int64, 0, len(copies))
+	for v := range copies {
+		if !wanted[v] {
+			return fmt.Errorf("orphan metadata/%d.%s is not listed by any published snapshot", v, revocationsMetaKey)
+		}
+		retained = append(retained, v)
+	}
+	slices.Sort(retained)
+	fmt.Printf("Verified published revocation list: snapshot=v%d list=metadata/%d.%s retained_lists=%v\n",
+		latestSnapVer, latest.Version, revocationsMetaKey, retained)
+	return nil
+}
+
+func checkMetaFileBytes(raw []byte, entry *metadata.MetaFiles) error {
+	if int64(len(raw)) != entry.Length {
+		return fmt.Errorf("length %d, snapshot lists %d", len(raw), entry.Length)
+	}
+	sum := sha256.Sum256(raw)
+	if !bytes.Equal(sum[:], entry.Hashes["sha256"]) {
+		return errors.New("sha256 differs from the snapshot entry")
+	}
 	return nil
 }
 
@@ -1398,7 +1491,7 @@ func verifySingleTarget(repoDir, path string, tf *metadata.TargetFiles, sigsumCf
 	if err != nil {
 		return release.Manifest{}, err
 	}
-	if err := manifest.ValidateForUpdater(release.CurrentSchemaVersion); err != nil {
+	if err := manifest.ValidateForUpdater(releasetrust.UpdaterVersion); err != nil {
 		return release.Manifest{}, err
 	}
 
