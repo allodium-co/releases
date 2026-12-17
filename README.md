@@ -23,25 +23,26 @@ manifests under `targets/`, and digest-pinned chart archives under `charts/`) is
 committed and reviewed on `main`. Temporary soak holds (`<env>/holds/<sha256>.json`)
 live on the separate `holds` branch (see [Publishing a hold](#publishing-a-hold-single-signer)).
 
-Online metadata (`snapshot`, `timestamp`, and the versioned holds index
-`metadata/<N>.holds-index.json`) is **never committed** to git.
+Online metadata (`snapshot`, `timestamp`, the versioned holds index
+`metadata/<N>.holds-index.json`, and the versioned revocation list copy
+`metadata/<V>.revocations.json`) is **never committed** to git.
 `.github/workflows/resign-staging.yml` runs on a twice-daily schedule, on merges to
 `main` touching `staging/`, via `workflow_dispatch`, and via `workflow_run`
 after pushes to the `holds` branch. It validates the `holds` branch against
 `main`'s root, overlays verified active `staging/holds/<sha256>.json` files onto
 `main`'s `staging/` tree (dropping expired holds before signing), fetches the
-live `timestamp.json`, recent `<N>.snapshot.json`, and matching
-`<N>.holds-index.json` files (cache-busted) to preserve strict TUF version
+live `timestamp.json`, recent `<N>.snapshot.json`, and the
+`<N>.holds-index.json` and `<V>.revocations.json` files they list (cache-busted) to preserve strict TUF version
 monotonicity and carry forward active live holds, fails closed on HTTP 404
 unless an explicit `initial_publish=true` bootstrap dispatch is requested,
-re-signs `snapshot` (which writes `metadata/<N>.holds-index.json` and records
-`"holds-index.json"` in `snapshot` meta) and `timestamp` with the
+re-signs `snapshot` (which writes `metadata/<N>.holds-index.json` and
+`metadata/<V>.revocations.json` and records both in `snapshot` meta) and `timestamp` with the
 `STAGING_ONLINE_SIGNING_KEY` secret in the `main`-only `staging-signing`
 environment, verifies the complete assembled feed with `allodium-release verify`,
-holds-index/retention checks, `release-verifier verify` (`releasetrust.Verify`),
+holds-index, revocation list, and retention checks, `release-verifier verify` (`releasetrust.Verify`),
 and `release-verifier render`, including a stateful upgrade check (with outage
-recovery if the live feed already expired), retains the previous 1–2 snapshot
-and holds-index files (`N`, `N-1`, `N-2`) across CDN cache transitions, and
+recovery if the live feed already expired), retains the previous 1–2 snapshots
+(`N`, `N-1`, `N-2`) with the holds-index and revocation list files they list across CDN cache transitions, and
 deploys the static artifact directly to GitHub Pages.
 
 ## Publishing a hold (single signer)
@@ -192,6 +193,27 @@ Binding the lift to exact `hold_sha256` entries allows lifting multiple holds
 on one digest while ensuring any subsequent new hold on the same manifest
 digest is never pre-lifted.
 
+## Revocation list (covered by `snapshot`)
+
+`snapshot` also says which version of `revocations.json` is current, so a mirror
+cannot serve an old list next to a current feed.
+
+- **Snapshot meta key:** `revocations.json` in `snapshot.signed.meta`, with the
+  list's own `version` (`<V>`), its exact byte `length`, and `hashes.sha256`.
+- **Path and retention:** `metadata/<V>.revocations.json` holds the same bytes as
+  `revocations.json`, which stays published for older verifiers. A copy stays
+  published as long as a published snapshot (`N`, `N-1`, `N-2`) lists it. Copies
+  are written by the re-sign job and never committed to git.
+- **A changed list needs a new version.** `allodium-release root revoke` gives it
+  one. The re-sign job refuses a list that is older than the published one, or
+  that has other content under the same version.
+- **The entry is permanent.** Verifiers refuse a snapshot that lost an entry it
+  listed before. After the first publish with this entry, the dataplane commit
+  pinned in `resign-staging.yml` and `verify-staging.yml` must never go back to
+  one whose `allodium-release` does not write it. The re-sign job refuses to
+  publish a snapshot without the entry. If a publish fails, fix it with a later
+  commit.
+
 ## Expiry windows
 
 | Role | Signed by | Expiry | Refresh cadence |
@@ -201,6 +223,7 @@ digest is never pre-lifted.
 | `revocations.json` | 2-of-3 offline root keys | 180 days (staging; CLI default 30 days) | On revocation or prior to expiry |
 | `holds/<sha256>.json` | 1-of-N root or targets key | 7 days | Temporary soak hold only |
 | `holds-index` (`metadata/<N>.holds-index.json`) | Covered by `snapshot` (1-of-1 online key) | Bound to `snapshot` (30 days) | Every publish (retained for `N`, `N-1`, `N-2`) |
+| `revocations` copy (`metadata/<V>.revocations.json`) | Same file as `revocations.json`, covered by `snapshot` | Same as `revocations.json` | Every publish (retained while a published snapshot lists it) |
 | `snapshot` (`metadata/<N>.snapshot.json`) | 1-of-1 online key | 30 days | Twice daily |
 | `timestamp` (`metadata/timestamp.json`) | 1-of-1 online key | 2 days (maximum, enforced) | Twice daily (scheduled) |
 

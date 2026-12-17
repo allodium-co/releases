@@ -3,8 +3,8 @@
 Published feed URL: `https://allodium-co.github.io/releases/staging`
 
 This directory holds the reviewed, committed TUF metadata for the staging root.
-Online roles (`snapshot`, `timestamp`, and versioned `metadata/<N>.holds-index.json`)
-are **not** committed here; they are re-signed twice daily by
+Online roles (`snapshot`, `timestamp`) and the versioned files that `snapshot`
+lists (`metadata/<N>.holds-index.json`, `metadata/<V>.revocations.json`) are **not** committed here; they are re-signed twice daily by
 `.github/workflows/resign-staging.yml` and deployed directly to GitHub Pages
 from an Actions artifact without creating commits.
 
@@ -20,6 +20,7 @@ from an Actions artifact without creating commits.
 | `targets/releases/<channel>/<version>.json` (+ `<sha256>.<version>.json`) | Yes | Listed in `targets` | — |
 | `charts/<name>-<version>.tgz` | Yes | Digest-pinned in release manifest | — |
 | `metadata/<N>.holds-index.json` | No (Actions artifact) | Covered by `snapshot` (`holds-index.json` meta entry; no unversioned copy; retained for `N`, `N-1`, `N-2`) | Bound to `snapshot` |
+| `metadata/<V>.revocations.json` | No (Actions artifact) | Same bytes as `revocations.json`, covered by `snapshot` (`revocations.json` meta entry; retained while a published snapshot lists it) | Same as `revocations.json` |
 | `metadata/<N>.snapshot.json` | No (Actions artifact) | 1-of-1 online key (`STAGING_ONLINE_SIGNING_KEY` in `staging-signing` env) | 30 days, re-signed twice daily |
 | `metadata/timestamp.json` | No (Actions artifact) | 1-of-1 online key (`STAGING_ONLINE_SIGNING_KEY` in `staging-signing` env) | 2 days (maximum, enforced), re-signed twice daily |
 
