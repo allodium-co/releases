@@ -58,6 +58,8 @@ func main() {
 	skipInvalidHolds := flag.Bool("skip-invalid", false, "skip invalid entries on holds branch with ::error:: annotations instead of failing the walk")
 	verifyHeldFeed := flag.String("verify-release-held", "", "feed directory to verify release-verifier PollOnce reports held")
 	expectedHeldDigest := flag.String("expected-held-digest", "", "expected held manifest digest (sha256:...) for -verify-release-held")
+	verifyRefusedFeed := flag.String("verify-release-refused", "", "feed directory to verify release-verifier PollOnce refuses with -expected-reason")
+	expectedReason := flag.String("expected-reason", "", "expected refusal reason for -verify-release-refused")
 	verifyHoldsIndexFeed := flag.String("verify-holds-index", "", "assembled feed directory to verify snapshot holds-index.json and retained snapshot/index versions")
 	flag.Parse()
 
@@ -85,6 +87,14 @@ func main() {
 	if strings.TrimSpace(*verifyHeldFeed) != "" {
 		if err := verifyReleaseStatusHeld(*verifyHeldFeed, *pinnedRootPath, *channelStr, *minSeq, *expectedHeldDigest); err != nil {
 			fmt.Fprintf(os.Stderr, "release-verifier held status check failed: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
+
+	if strings.TrimSpace(*verifyRefusedFeed) != "" {
+		if err := verifyReleaseStatusRefused(*verifyRefusedFeed, *pinnedRootPath, *channelStr, *minSeq, *expectedReason); err != nil {
+			fmt.Fprintf(os.Stderr, "release-verifier refusal check failed: %v\n", err)
 			os.Exit(1)
 		}
 		return
@@ -174,11 +184,12 @@ func verifyStatefulUpgrade(prevDir, nextDir, pinnedPath, channelStr string, minS
 		RunningUpdater: releasetrust.UpdaterVersion,
 		Now:            func() time.Time { return prevNow },
 	})
-	if reason, ok := releasetrust.ReasonOf(err); ok && reason == releasetrust.ReasonHeld {
-		// A held latest release is a normal live feed, and its metadata verified.
-		// The state returned with the refusal lacks the newest release that clients
-		// saw before the hold. Without it a sequence rollback would pass here.
-		fmt.Printf("Previous live feed verified (latest release held): %v\n", err)
+	if why, ok := publishableRefusal(err, prevRes, ch); ok {
+		// A held latest release, or a channel whose every release is revoked, is
+		// a normal live feed, and its metadata verified. The state returned with
+		// the refusal lacks the newest release that clients saw before. Without
+		// it a sequence rollback would pass here.
+		fmt.Printf("Previous live feed verified (%s): %v\n", why, err)
 		prevRes.State.LastSeenSequence, prevRes.State.LastSeenDigest, err = newestRelease(prevRes.State.Targets, ch)
 	}
 	if err != nil {
@@ -199,12 +210,12 @@ func verifyStatefulUpgrade(prevDir, nextDir, pinnedPath, channelStr string, minS
 		Now:            func() time.Time { return now },
 	})
 	if err != nil {
-		if reason, ok := releasetrust.ReasonOf(err); ok && reason == releasetrust.ReasonHeld {
+		if why, ok := publishableRefusal(err, nextRes, ch); ok {
 			mode := "upgrade"
 			if prevExpired {
 				mode = "expired-feed recovery"
 			}
-			fmt.Printf("Stateful %s verified (latest release held): %v\n", mode, err)
+			fmt.Printf("Stateful %s verified (%s): %v\n", mode, why, err)
 			return nil
 		}
 		return fmt.Errorf("verify upgraded feed with prior verifier state: %w", err)
@@ -217,6 +228,58 @@ func verifyStatefulUpgrade(prevDir, nextDir, pinnedPath, channelStr string, minS
 	fmt.Printf("Stateful %s verified: channel=%s version=%s seq=%d root=v%d warnings=%d\n",
 		mode, nextRes.Manifest.Channel, nextRes.Manifest.Version, nextRes.Manifest.Sequence, nextRes.RootVersion, len(nextRes.Warnings))
 	return nil
+}
+
+// publishableRefusal reports whether a releasetrust.Verify refusal still leaves
+// a feed fit to publish: its metadata verified and only the choice of release
+// was refused. A held newest release is one such refusal. A channel whose every
+// release is revoked is the other, because publishing that feed is how the
+// revocation reaches installs. Signature, rollback and freshness refusals carry
+// other reasons and are never publishable.
+func publishableRefusal(err error, res releasetrust.Result, channel release.Channel) (string, bool) {
+	reason, ok := releasetrust.ReasonOf(err)
+	if !ok {
+		return "", false
+	}
+	switch reason {
+	case releasetrust.ReasonHeld:
+		return "latest release held", true
+	case releasetrust.ReasonRevoked:
+		if allRevoked(res.State.Targets, res.Revocations, channel) {
+			return "every release revoked", true
+		}
+	}
+	return "", false
+}
+
+// allRevoked reports whether verified targets metadata lists at least one
+// release on a channel and the revocation list revokes all of them.
+func allRevoked(targetsRaw []byte, revocations release.RevocationList, channel release.Channel) bool {
+	if len(targetsRaw) == 0 {
+		return false
+	}
+	targetsMeta, err := metadata.Targets().FromBytes(targetsRaw)
+	if err != nil {
+		return false
+	}
+	var found bool
+	for _, tf := range targetsMeta.Signed.Targets {
+		if tf == nil || tf.Custom == nil {
+			return false
+		}
+		custom, err := release.ParseTargetCustom(*tf.Custom)
+		if err != nil {
+			return false
+		}
+		if custom.Channel != channel {
+			continue
+		}
+		if !revocations.IsRevoked(release.Digest("sha256:" + hex.EncodeToString(tf.Hashes[release.HashSHA256]))) {
+			return false
+		}
+		found = true
+	}
+	return found
 }
 
 // newestRelease returns the highest release sequence on a channel, and its
@@ -296,19 +359,49 @@ func verifyCommittedRepo(repoDir, pinnedPath, channelStr string, minSeq int64) e
 		return err
 	}
 
-	count, latestManifest, err := verifyTargets(repoDir, targetsMeta, *sigsumCfg, ch, minSeq)
+	count, latest, err := verifyTargets(repoDir, targetsMeta, *sigsumCfg, ch, minSeq, revList)
 	if err != nil {
 		return err
 	}
 
-	rendered, err := verifyLatestCharts(repoDir, latestManifest)
+	rendered, err := renderReleaseLeft(repoDir, ch, latest)
 	if err != nil {
 		return err
 	}
 
 	fmt.Printf("Verified committed staging metadata: root=v%d targets=v%d revocations=v%d sigsum=%s releases=%d latest=%s(seq=%d) rendered_objects=%d\n",
-		tm.Root.Signed.Version, targetsMeta.Signed.Version, revList.Version, sigsumCfg.Mode, count, latestManifest.Version, latestManifest.Sequence, rendered)
+		tm.Root.Signed.Version, targetsMeta.Signed.Version, revList.Version, sigsumCfg.Mode, count, latest.newest.Version, latest.newest.Sequence, rendered)
 	return nil
+}
+
+// channelReleases names the newest release on a channel and the newest one
+// that is not revoked, the release installs fall back to. left is nil when
+// every release on the channel is revoked.
+type channelReleases struct {
+	newest release.Manifest
+	left   *release.Manifest
+}
+
+// renderReleaseLeft renders the release installs fall back to. A revocation
+// must always be publishable, so when the newest release is revoked a release
+// left that does not render, or no release left at all, is reported with an
+// error annotation instead of failing the check. A newest release that is not
+// revoked must still render.
+func renderReleaseLeft(repoDir string, channel release.Channel, rel channelReleases) (int, error) {
+	if rel.left == nil {
+		fmt.Printf("::error::Every release on channel %s is revoked. Installs refuse the feed with the reason revoked until a newer release is published.\n", channel)
+		return 0, nil
+	}
+	rendered, err := verifyLatestCharts(repoDir, *rel.left)
+	if rel.left.Sequence == rel.newest.Sequence {
+		return rendered, err
+	}
+	if err != nil {
+		fmt.Printf("::error::Release %s is revoked, and %s, the release installs fall back to, does not render: %v\n", rel.newest.Version, rel.left.Version, err)
+		return 0, nil
+	}
+	fmt.Printf("Release %s is revoked; installs fall back to %s (seq %d), which renders.\n", rel.newest.Version, rel.left.Version, rel.left.Sequence)
+	return rendered, nil
 }
 
 func verifyRootChain(metaDir, pinnedPath string, now time.Time) (*trustedmetadata.TrustedMetadata, string, error) {
@@ -984,16 +1077,47 @@ func defaultStagingNamespaceMap() map[string]string {
 }
 
 func verifyReleaseStatusHeld(feedDir, pinnedPath, channelStr string, minSeq int64, expectedDigest string) error {
+	rel, err := pollRefusedRelease(feedDir, pinnedPath, channelStr, minSeq, string(releasetrust.ReasonHeld))
+	if err != nil {
+		return err
+	}
+	if rel.Status.Hold == nil {
+		return errors.New("expected Release status.hold to be populated")
+	}
+	if expectedDigest != "" && rel.Status.Hold.Digest != expectedDigest {
+		return fmt.Errorf("expected held digest %q, got %q", expectedDigest, rel.Status.Hold.Digest)
+	}
+	enc, _ := json.Marshal(rel.Status)
+	fmt.Printf("Verified Release status held: name=%s status=%s\n", rel.Metadata.Name, string(enc))
+	return nil
+}
+
+func verifyReleaseStatusRefused(feedDir, pinnedPath, channelStr string, minSeq int64, expectedReason string) error {
+	if strings.TrimSpace(expectedReason) == "" {
+		return errors.New("-expected-reason is required with -verify-release-refused")
+	}
+	rel, err := pollRefusedRelease(feedDir, pinnedPath, channelStr, minSeq, expectedReason)
+	if err != nil {
+		return err
+	}
+	enc, _ := json.Marshal(rel.Status)
+	fmt.Printf("Verified Release status refused (%s): name=%s status=%s\n", expectedReason, rel.Metadata.Name, string(enc))
+	return nil
+}
+
+// pollRefusedRelease polls a feed once, as an install's release-verifier
+// does, and checks that it refuses the feed with the given reason.
+func pollRefusedRelease(feedDir, pinnedPath, channelStr string, minSeq int64, expectedReason string) (releaseverifier.Release, error) {
 	if pinnedPath == "" {
 		pinnedPath = filepath.Join(feedDir, "metadata", "1.root.json")
 	}
 	pinnedRoot, err := os.ReadFile(pinnedPath)
 	if err != nil {
-		return fmt.Errorf("read pinned root: %w", err)
+		return releaseverifier.Release{}, fmt.Errorf("read pinned root: %w", err)
 	}
 	ch, err := release.ParseChannel(channelStr)
 	if err != nil {
-		return err
+		return releaseverifier.Release{}, err
 	}
 	store := &memReleaseStore{}
 	v, err := releaseverifier.NewVerifier(releaseverifier.Config{
@@ -1005,27 +1129,19 @@ func verifyReleaseStatusHeld(feedDir, pinnedPath, channelStr string, minSeq int6
 		},
 	}, releasetrust.NewFSRepository(os.DirFS(feedDir)), nil, store, nil, nil, nil)
 	if err != nil {
-		return fmt.Errorf("init release verifier: %w", err)
+		return releaseverifier.Release{}, fmt.Errorf("init release verifier: %w", err)
 	}
 	rel, err := v.PollOnce(context.Background())
 	if err != nil {
-		return fmt.Errorf("poll once: %w", err)
+		return releaseverifier.Release{}, fmt.Errorf("poll once: %w", err)
 	}
 	if rel.Status.Phase != releaseverifier.PhaseRefused {
-		return fmt.Errorf("expected Release status phase=%q, got %q", releaseverifier.PhaseRefused, rel.Status.Phase)
+		return releaseverifier.Release{}, fmt.Errorf("expected Release status phase=%q, got %q", releaseverifier.PhaseRefused, rel.Status.Phase)
 	}
-	if rel.Status.Reason != string(releasetrust.ReasonHeld) {
-		return fmt.Errorf("expected Release status reason=%q, got %q (message=%q)", releasetrust.ReasonHeld, rel.Status.Reason, rel.Status.Message)
+	if rel.Status.Reason != expectedReason {
+		return releaseverifier.Release{}, fmt.Errorf("expected Release status reason=%q, got %q (message=%q)", expectedReason, rel.Status.Reason, rel.Status.Message)
 	}
-	if rel.Status.Hold == nil {
-		return errors.New("expected Release status.hold to be populated")
-	}
-	if expectedDigest != "" && rel.Status.Hold.Digest != expectedDigest {
-		return fmt.Errorf("expected held digest %q, got %q", expectedDigest, rel.Status.Hold.Digest)
-	}
-	enc, _ := json.Marshal(rel.Status)
-	fmt.Printf("Verified Release status held: name=%s status=%s\n", rel.Metadata.Name, string(enc))
-	return nil
+	return rel, nil
 }
 
 type HoldsIndex struct {
@@ -1435,7 +1551,8 @@ func verifyTargets(
 	sigsumCfg releasetrust.SigsumConfig,
 	channel release.Channel,
 	minSeq int64,
-) (int, release.Manifest, error) {
+	revocations release.RevocationList,
+) (int, channelReleases, error) {
 	paths := make([]string, 0, len(targetsMeta.Signed.Targets))
 	for p := range targetsMeta.Signed.Targets {
 		paths = append(paths, p)
@@ -1443,29 +1560,33 @@ func verifyTargets(
 	slices.Sort(paths)
 
 	var matchingChannel int
-	var maxChannelSeq int64
-	var latestManifest release.Manifest
+	var latest channelReleases
 	for _, p := range paths {
 		tf := targetsMeta.Signed.Targets[p]
 		manifest, err := verifySingleTarget(repoDir, p, tf, sigsumCfg)
 		if err != nil {
-			return 0, release.Manifest{}, fmt.Errorf("target %s: %w", p, err)
+			return 0, channelReleases{}, fmt.Errorf("target %s: %w", p, err)
 		}
-		if manifest.Channel == channel {
-			matchingChannel++
-			if manifest.Sequence > maxChannelSeq {
-				maxChannelSeq = manifest.Sequence
-				latestManifest = manifest
-			}
+		if manifest.Channel != channel {
+			continue
+		}
+		matchingChannel++
+		if manifest.Sequence > latest.newest.Sequence {
+			latest.newest = manifest
+		}
+		digest := release.Digest("sha256:" + hex.EncodeToString(tf.Hashes[release.HashSHA256]))
+		if !revocations.IsRevoked(digest) && (latest.left == nil || manifest.Sequence > latest.left.Sequence) {
+			left := manifest
+			latest.left = &left
 		}
 	}
 	if matchingChannel == 0 {
-		return 0, release.Manifest{}, fmt.Errorf("no releases found on channel %q", channel)
+		return 0, channelReleases{}, fmt.Errorf("no releases found on channel %q", channel)
 	}
-	if maxChannelSeq < minSeq {
-		return 0, release.Manifest{}, fmt.Errorf("highest %q sequence %d is below required minimum %d", channel, maxChannelSeq, minSeq)
+	if latest.newest.Sequence < minSeq {
+		return 0, channelReleases{}, fmt.Errorf("highest %q sequence %d is below required minimum %d", channel, latest.newest.Sequence, minSeq)
 	}
-	return len(paths), latestManifest, nil
+	return len(paths), latest, nil
 }
 
 func verifyLatestCharts(repoDir string, manifest release.Manifest) (int, error) {

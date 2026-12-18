@@ -1839,4 +1839,223 @@ PY
     fi
   done
   echo "OK: dropping the newest release is refused, held or not"
+
+  # 28. A revocation is always published, whatever release is left. Revoking the
+  #     newest release leaves 0.0.1-staging.2, which cannot render with the
+  #     staging namespace map, and revoking every release leaves none. Both
+  #     publish with an error annotation, the pull request check reports both,
+  #     and a poll refuses an all-revoked feed with the reason revoked.
+  release_hex() {
+    jq -r --arg p "releases/stable/$2.json" '.signed.targets[$p].hashes.sha256' "$1/metadata/targets.json"
+  }
+  revoke_release() {
+    # revoke_release <repo> <version> <sequence> <min-replacement-sequence>
+    local out
+    out="$("$CLI_BIN" root revoke \
+      --repo "$1" \
+      --digest "sha256:$(release_hex "$1" "$2")" \
+      --version "$2" \
+      --sequence "$3" \
+      --min-replacement-sequence "$4" \
+      --reason "test revocation of $2" \
+      --allow-stranded \
+      --sign-key "file:${KEYS_DIR}/r1.pem" \
+      --sign-key "file:${KEYS_DIR}/r2.pem" 2>&1)" || {
+      printf '%s\n' "$out" >&2
+      echo "ERROR: revoking $2 failed" >&2
+      exit 1
+    }
+  }
+  # verify_committed_log <repo>: the pull request check on a committed tree.
+  verify_committed_log() {
+    VERIFY_TMP="$(mktemp -d "${DATAPLANE_DIR}/.verify_committed.XXXXXX")"
+    cp "${SCRIPT_DIR}/verify_committed.go" "${VERIFY_TMP}/main.go"
+    local rc=0
+    (
+      cd "$DATAPLANE_DIR"
+      CGO_ENABLED=0 go run "./$(basename "$VERIFY_TMP")" -repo "$1" -channel stable -min-sequence 1
+    ) 2>&1 || rc=$?
+    rm -rf "$VERIFY_TMP"
+    VERIFY_TMP=""
+    return "$rc"
+  }
+  # run_verify_committed <args...>: another verify_committed.go mode.
+  run_verify_committed() {
+    VERIFY_TMP="$(mktemp -d "${DATAPLANE_DIR}/.verify_committed.XXXXXX")"
+    cp "${SCRIPT_DIR}/verify_committed.go" "${VERIFY_TMP}/main.go"
+    local rc=0
+    (
+      cd "$DATAPLANE_DIR"
+      CGO_ENABLED=0 go run "./$(basename "$VERIFY_TMP")" "$@"
+    ) 2>&1 || rc=$?
+    rm -rf "$VERIFY_TMP"
+    VERIFY_TMP=""
+    return "$rc"
+  }
+
+  EPH_REPO_NEWEST_REVOKED="${TMP_DIR}/repo-newest-revoked"
+  cp -R "$EPH_REPO" "$EPH_REPO_NEWEST_REVOKED"
+  revoke_release "$EPH_REPO_NEWEST_REVOKED" 0.0.1-staging.3 3 2
+  EPH_REPO_ALL_REVOKED="${TMP_DIR}/repo-all-revoked"
+  cp -R "$EPH_REPO_NEWEST_REVOKED" "$EPH_REPO_ALL_REVOKED"
+  revoke_release "$EPH_REPO_ALL_REVOKED" 0.0.1-staging.2 2 4
+  revoke_release "$EPH_REPO_ALL_REVOKED" 0.0.1-staging.1 1 4
+  NEWEST_LIST_VER="$(jq -r '.signed.version' "${EPH_REPO_NEWEST_REVOKED}/revocations.json")"
+  ALL_LIST_VER="$(jq -r '.signed.version' "${EPH_REPO_ALL_REVOKED}/revocations.json")"
+
+  # The pull request check renders the release installs fall back to, and
+  # reports both cases without failing.
+  PR_LOG="$(verify_committed_log "$EPH_REPO_NEWEST_REVOKED")" || {
+    printf '%s\n' "$PR_LOG" >&2
+    echo "ERROR: the pull request check must not fail a tree whose newest release is revoked" >&2
+    exit 1
+  }
+  if [[ "$PR_LOG" != *"::error::"*"0.0.1-staging.3 is revoked"*"0.0.1-staging.2"*"does not render"* ]]; then
+    printf '%s\n' "$PR_LOG" >&2
+    echo "ERROR: the pull request check must report that the release left after the revocation does not render" >&2
+    exit 1
+  fi
+  PR_LOG="$(verify_committed_log "$EPH_REPO_ALL_REVOKED")" || {
+    printf '%s\n' "$PR_LOG" >&2
+    echo "ERROR: the pull request check must not fail a tree whose releases are all revoked" >&2
+    exit 1
+  }
+  if [[ "$PR_LOG" != *"::error::Every release on channel stable is revoked"* ]]; then
+    printf '%s\n' "$PR_LOG" >&2
+    echo "ERROR: the pull request check must report that every release is revoked" >&2
+    exit 1
+  fi
+  # The newest release that is left is still rendered when nothing newer is revoked.
+  EPH_REPO_OLDEST_REVOKED="${TMP_DIR}/repo-oldest-revoked"
+  cp -R "$EPH_REPO" "$EPH_REPO_OLDEST_REVOKED"
+  revoke_release "$EPH_REPO_OLDEST_REVOKED" 0.0.1-staging.1 1 2
+  PR_LOG="$(verify_committed_log "$EPH_REPO_OLDEST_REVOKED")" || {
+    printf '%s\n' "$PR_LOG" >&2
+    echo "ERROR: the pull request check must pass when only an older release is revoked" >&2
+    exit 1
+  }
+  if [[ "$PR_LOG" == *"::error::"* || "$PR_LOG" != *"latest=0.0.1-staging.3(seq=3)"* ]]; then
+    printf '%s\n' "$PR_LOG" >&2
+    echo "ERROR: with only an older release revoked, the pull request check must render the newest release without an error" >&2
+    exit 1
+  fi
+  echo "OK: the pull request check renders the release installs fall back to and reports a revoked newest and an all-revoked channel"
+
+  # The re-sign job publishes both revocations, one after the other.
+  NEWEST_LOG="$(resign_on "${TMP_DIR}/out-recovered" "$EPH_REPO_NEWEST_REVOKED" "${TMP_DIR}/out-newest-revoked" 2>&1)" || {
+    printf '%s\n' "$NEWEST_LOG" >&2
+    echo "ERROR: revoking the newest release must publish even though the release left does not render" >&2
+    exit 1
+  }
+  if [[ "$NEWEST_LOG" != *"::error::"*"0.0.1-staging.2"*"does not render"* ]]; then
+    printf '%s\n' "$NEWEST_LOG" >&2
+    echo "ERROR: the re-sign job must report that the release left after the revocation does not render" >&2
+    exit 1
+  fi
+  assert_revocations_published "${TMP_DIR}/out-newest-revoked" 3 "$NEWEST_LIST_VER" "1 ${NEWEST_LIST_VER}"
+
+  ALL_LOG="$(resign_on "${TMP_DIR}/out-newest-revoked" "$EPH_REPO_ALL_REVOKED" "${TMP_DIR}/out-all-revoked" 2>&1)" || {
+    printf '%s\n' "$ALL_LOG" >&2
+    echo "ERROR: revoking every release must publish" >&2
+    exit 1
+  }
+  if [[ "$ALL_LOG" != *"::error::Every release on channel stable is revoked"* ]]; then
+    printf '%s\n' "$ALL_LOG" >&2
+    echo "ERROR: the re-sign job must report that every release is revoked" >&2
+    exit 1
+  fi
+  assert_revocations_published "${TMP_DIR}/out-all-revoked" 4 "$ALL_LIST_VER" "1 ${NEWEST_LIST_VER} ${ALL_LIST_VER}"
+
+  # Once a feed with every release revoked is live, the next run accepts it.
+  resign_on "${TMP_DIR}/out-all-revoked" "$EPH_REPO_ALL_REVOKED" "${TMP_DIR}/out-all-revoked-again" >/dev/null 2>&1 || {
+    echo "ERROR: re-signing on top of a live feed with every release revoked must publish" >&2
+    exit 1
+  }
+  assert_revocations_published "${TMP_DIR}/out-all-revoked-again" 5 "$ALL_LIST_VER" "${NEWEST_LIST_VER} ${ALL_LIST_VER}"
+
+  # A verifier that polls the published feed refuses with the reason revoked.
+  POLL_LOG="$(run_verify_committed \
+    -verify-release-refused "${TMP_DIR}/out-all-revoked-again/staging" \
+    -expected-reason revoked \
+    -pinned-root "${TMP_DIR}/out-all-revoked-again/staging/metadata/1.root.json")" || {
+    printf '%s\n' "$POLL_LOG" >&2
+    echo "ERROR: a verifier polling the all-revoked feed must refuse with the reason revoked" >&2
+    exit 1
+  }
+  printf '%s\n' "$POLL_LOG"
+  echo "OK: revoking the newest release, then every release, published with an error annotation, and a poll refuses with the reason revoked"
+
+  # The signature, rollback and freshness checks still stop a bad feed.
+  # Bad signature: a revocation list whose signature does not verify.
+  EPH_REPO_BAD_LIST_SIG="${TMP_DIR}/repo-all-revoked-bad-sig"
+  cp -R "$EPH_REPO_ALL_REVOKED" "$EPH_REPO_BAD_LIST_SIG"
+  jq '.signatures |= map(.sig |= (if .[0:1] == "0" then "1" else "0" end) + .[1:])' \
+    "${EPH_REPO_ALL_REVOKED}/revocations.json" > "${EPH_REPO_BAD_LIST_SIG}/revocations.json"
+  if BAD_LOG="$(resign_on "${TMP_DIR}/out-all-revoked" "$EPH_REPO_BAD_LIST_SIG" "${TMP_DIR}/out-should-fail-bad-sig" 2>&1)"; then
+    echo "ERROR: resign-staging.sh must refuse a revocation list with a bad signature" >&2
+    exit 1
+  fi
+  if [[ "$BAD_LOG" != *"insufficient valid signatures"* ]]; then
+    printf '%s\n' "$BAD_LOG" >&2
+    echo "ERROR: a revocation list with a bad signature was refused for the wrong reason" >&2
+    exit 1
+  fi
+  # Rollback: the list from before every release was revoked.
+  if BAD_LOG="$(resign_on "${TMP_DIR}/out-all-revoked" "$EPH_REPO_NEWEST_REVOKED" "${TMP_DIR}/out-should-fail-rollback" 2>&1)"; then
+    echo "ERROR: resign-staging.sh must refuse to roll back to an older revocation list" >&2
+    exit 1
+  fi
+  if [[ "$BAD_LOG" != *"revocations.json v${NEWEST_LIST_VER} is older than the v${ALL_LIST_VER}"* ]]; then
+    printf '%s\n' "$BAD_LOG" >&2
+    echo "ERROR: rolling back the revocation list was refused for the wrong reason" >&2
+    exit 1
+  fi
+  # The same three checks on the stateful upgrade from the all-revoked live feed.
+  STATEFUL_BAD_DIR="${TMP_DIR}/stateful-bad"
+  for bad_case in bad-signature rollback expired-timestamp; do
+    rm -rf "$STATEFUL_BAD_DIR"
+    case "$bad_case" in
+      bad-signature)
+        cp -R "${TMP_DIR}/out-all-revoked-again/staging" "$STATEFUL_BAD_DIR"
+        jq '.signatures |= map(.sig |= (if .[0:1] == "0" then "1" else "0" end) + .[1:])' \
+          "${TMP_DIR}/out-all-revoked-again/staging/metadata/timestamp.json" > "${STATEFUL_BAD_DIR}/metadata/timestamp.json"
+        want_reason="tampered|insufficient_signatures"
+        ;;
+      rollback)
+        cp -R "${TMP_DIR}/out-newest-revoked/staging" "$STATEFUL_BAD_DIR"
+        want_reason="rollback"
+        ;;
+      expired-timestamp)
+        cp -R "${TMP_DIR}/out-all-revoked-again/staging" "$STATEFUL_BAD_DIR"
+        (
+          cd "$DATAPLANE_DIR"
+          go run "${TMP_DIR}/sign_targets.go" expire-timestamp "${STATEFUL_BAD_DIR}/metadata/timestamp.json" "${KEYS_DIR}/online.pem"
+        )
+        want_reason="stale"
+        ;;
+    esac
+    if BAD_LOG="$(run_verify_committed \
+      -verify-stateful-upgrade \
+      -prev-dir "${TMP_DIR}/out-all-revoked/staging" \
+      -next-dir "$STATEFUL_BAD_DIR" \
+      -pinned-root "${TMP_DIR}/out-all-revoked/staging/metadata/1.root.json")"; then
+      printf '%s\n' "$BAD_LOG" >&2
+      echo "ERROR: the stateful upgrade check must refuse a feed with a ${bad_case} after every release is revoked" >&2
+      exit 1
+    fi
+    if ! grep -Eq "release refused \((${want_reason})\)" <<<"$BAD_LOG"; then
+      printf '%s\n' "$BAD_LOG" >&2
+      echo "ERROR: the stateful upgrade check refused a ${bad_case} for the wrong reason (want ${want_reason})" >&2
+      exit 1
+    fi
+    if POLL_LOG="$(run_verify_committed \
+      -verify-release-refused "$STATEFUL_BAD_DIR" \
+      -expected-reason revoked \
+      -pinned-root "${TMP_DIR}/out-all-revoked/staging/metadata/1.root.json")"; then
+      printf '%s\n' "$POLL_LOG" >&2
+      echo "ERROR: a poll must not report the reason revoked for a feed with a ${bad_case}" >&2
+      exit 1
+    fi
+  done
+  echo "OK: with every release revoked, a bad signature, a rollback and an expired timestamp are still refused"
 fi

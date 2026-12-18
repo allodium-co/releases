@@ -630,7 +630,29 @@ VERIFY_RC=$?
 set -e
 printf '%s\n' "${VERIFY_JSON}"
 
+# stable_releases <feed-dir>: the feed's stable releases as JSON objects with
+# version, sequence, digest and revoked.
+stable_releases() {
+  jq -c --slurpfile rev "$1/revocations.json" '
+    [$rev[0].signed.revoked[]?.digest] as $revoked
+    | [.signed.targets | to_entries[]
+        | select(.key | startswith("releases/stable/"))
+        | {version: .value.custom.version, sequence: .value.custom.sequence, digest: ("sha256:" + .value.hashes.sha256)}
+        | .revoked = (.digest as $d | $revoked | index($d) != null)]' "$1/metadata/targets.json"
+}
+# all_releases_revoked <feed-dir>: succeeds when the feed lists stable releases
+# and its revocation list revokes every one of them.
+all_releases_revoked() {
+  stable_releases "$1" | jq -e 'length > 0 and all(.[]; .revoked)' >/dev/null
+}
+# newest_release_revoked <feed-dir>: prints the newest stable release when the
+# feed's revocation list revokes it, and nothing otherwise.
+newest_release_revoked() {
+  stable_releases "$1" | jq -r 'max_by(.sequence) // empty | select(.revoked) | .version'
+}
+
 RENDER_FEED_DIR="${OUT_DIR}/staging"
+VERIFY_REASON=""
 if [[ "$VERIFY_RC" -ne 0 ]]; then
   VERIFY_REASON="$(printf '%s' "${VERIFY_JSON}" | jq -r '.reason // empty' 2>/dev/null || true)"
   PUBLISHED_HOLD_COUNT=0
@@ -654,28 +676,59 @@ if [[ "$VERIFY_RC" -ne 0 ]]; then
       --repo "$UNHELD_DIR" \
       --key "file:${ONLINE_KEY}" \
       --expires-days "$TIMESTAMP_EXPIRES_DAYS" >/dev/null
-    "$VERIFIER_BIN" verify \
+    set +e
+    VERIFY_JSON="$("$VERIFIER_BIN" verify \
       --feed-dir "$UNHELD_DIR" \
       --pinned-root "${UNHELD_DIR}/metadata/1.root.json" \
       --channel stable \
       --min-sequence 1 \
-      --output json
+      --output json)"
+    VERIFY_RC=$?
+    set -e
+    printf '%s\n' "${VERIFY_JSON}"
+    VERIFY_REASON=""
+    if [[ "$VERIFY_RC" -ne 0 ]]; then
+      VERIFY_REASON="$(printf '%s' "${VERIFY_JSON}" | jq -r '.reason // empty' 2>/dev/null || true)"
+    fi
     RENDER_FEED_DIR="$UNHELD_DIR"
-  else
+  fi
+  # Every release on the channel revoked is refused with the reason revoked, after
+  # the signature, rollback and freshness checks passed. Publishing that feed is
+  # how the revocation reaches installs, so it is reported, not stopped.
+  if [[ "$VERIFY_RC" -ne 0 && "$VERIFY_REASON" == "revoked" ]] && all_releases_revoked "${OUT_DIR}/staging"; then
+    echo "::error::Every release on channel stable is revoked. Publishing the revocation anyway; installs refuse the feed with the reason revoked until a newer release is published."
+    RENDER_FEED_DIR=""
+  elif [[ "$VERIFY_RC" -ne 0 ]]; then
     exit "$VERIFY_RC"
   fi
 fi
 
-echo "==> Verifying assembled staging feed chart fetch and render with release-verifier render"
-RENDERED_YAML="$("$VERIFIER_BIN" render \
-  --feed-dir "${RENDER_FEED_DIR}" \
-  --pinned-root "${RENDER_FEED_DIR}/metadata/1.root.json" \
-  --channel stable \
-  --min-sequence 1 \
-  --namespace-map issuer=allodium-dataplane-issuer,storage=allodium-dataplane-storage,compute=allodium-dataplane-compute)"
-if [[ -z "${RENDERED_YAML}" ]]; then
-  echo "ERROR: release-verifier render produced empty output" >&2
-  exit 1
+if [[ -n "$RENDER_FEED_DIR" ]]; then
+  echo "==> Verifying assembled staging feed chart fetch and render with release-verifier render"
+  set +e
+  RENDERED_YAML="$("$VERIFIER_BIN" render \
+    --feed-dir "${RENDER_FEED_DIR}" \
+    --pinned-root "${RENDER_FEED_DIR}/metadata/1.root.json" \
+    --channel stable \
+    --min-sequence 1 \
+    --namespace-map issuer=allodium-dataplane-issuer,storage=allodium-dataplane-storage,compute=allodium-dataplane-compute)"
+  RENDER_RC=$?
+  set -e
+  if [[ "$RENDER_RC" -eq 0 && -z "${RENDERED_YAML}" ]]; then
+    echo "ERROR: release-verifier render produced empty output" >&2
+    RENDER_RC=1
+  fi
+  if [[ "$RENDER_RC" -ne 0 ]]; then
+    # A revocation must always be publishable. When the newest release is
+    # revoked, the release installs fall back to may be one that no longer
+    # renders; report it and publish the revocation anyway.
+    REVOKED_NEWEST="$(newest_release_revoked "${OUT_DIR}/staging")"
+    if [[ -z "$REVOKED_NEWEST" ]]; then
+      exit "$RENDER_RC"
+    fi
+    FALLBACK_VERSION="$(printf '%s' "${VERIFY_JSON}" | jq -r '.version // empty' 2>/dev/null || true)"
+    echo "::error::Release ${REVOKED_NEWEST} is revoked, and ${FALLBACK_VERSION:-the release left}, the release installs fall back to, does not render. Publishing the revocation anyway; publish a newer release that renders."
+  fi
 fi
 
 if [[ -n "$PREV_FEED_DIR" ]]; then
