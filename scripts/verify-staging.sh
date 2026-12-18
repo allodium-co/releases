@@ -1706,14 +1706,15 @@ PY
       exit 1
     fi
   }
-  # resign_on <live-site-dir> <repo> <out-dir> [args...]: re-sign on top of a served feed.
+  # resign_on <live-site-dir> <repo> <out-dir> [args...]: re-sign on top of a
+  # served feed, with ${RESIGN_SCRIPT} in place of resign-staging.sh when set.
   resign_on() {
     local rc=0
     PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
     python3 -m http.server "$PORT" --bind 127.0.0.1 --directory "$1" >/dev/null 2>&1 &
     HTTP_PID=$!
     sleep 1
-    "${SCRIPT_DIR}/resign-staging.sh" \
+    "${RESIGN_SCRIPT:-${SCRIPT_DIR}/resign-staging.sh}" \
       --staging-dir "$2" \
       --out-dir "$3" \
       --dataplane-dir "$DATAPLANE_DIR" \
@@ -1971,9 +1972,13 @@ PY
   EPH_REPO_BAD_UNRENDERABLE_CHART="${TMP_DIR}/repo-fallback-unrenderable-bad-chart"
   cp -R "$EPH_REPO_NEWEST_REVOKED" "$EPH_REPO_BAD_UNRENDERABLE_CHART"
   printf 'x' >> "${EPH_REPO_BAD_UNRENDERABLE_CHART}/charts/allodium-dataplane-compute-0.0.1-staging.2.tgz"
+  EPH_REPO_MISSING_CHART="${TMP_DIR}/repo-fallback-missing-chart"
+  cp -R "$EPH_REPO_NEWEST_REVOKED" "$EPH_REPO_MISSING_CHART"
+  rm "${EPH_REPO_MISSING_CHART}/charts/allodium-dataplane-compute-0.0.1-staging.2.tgz"
   for bad_case in "${EPH_REPO_BAD_NEWEST}:unmapped component namespace" \
                   "${EPH_REPO_BAD_CHART}:has a broken chart: component compute: chart archive digest does not match manifest" \
-                  "${EPH_REPO_BAD_UNRENDERABLE_CHART}:has a broken chart: component compute: chart archive digest does not match manifest"; do
+                  "${EPH_REPO_BAD_UNRENDERABLE_CHART}:has a broken chart: component compute: chart archive digest does not match manifest" \
+                  "${EPH_REPO_MISSING_CHART}:has a broken chart: component compute: fetch chart archive"; do
     bad_repo="${bad_case%%:*}"
     want_err="${bad_case#*:}"
     if BAD_LOG="$(verify_committed_log "$bad_repo")"; then
@@ -1997,7 +2002,26 @@ PY
       exit 1
     fi
   done
-  echo "OK: a newest release that is not revoked and does not render, and a fallback with a tampered chart, rendering or not, are still refused"
+  # A broken namespace map is the job's fault, not the release's, so it is not
+  # excused when the newest release is revoked: neither a map release-verifier
+  # render rejects, nor the same map handed to the check of the release left.
+  BAD_MAP_SCRIPTS="${TMP_DIR}/scripts-bad-namespace-map"
+  cp -R "$SCRIPT_DIR" "$BAD_MAP_SCRIPTS"
+  sed -i.orig 's/^STAGING_NAMESPACE_MAP="issuer=/STAGING_NAMESPACE_MAP="isuer=/' "${BAD_MAP_SCRIPTS}/resign-staging.sh"
+  if ! grep -q '^STAGING_NAMESPACE_MAP="isuer=' "${BAD_MAP_SCRIPTS}/resign-staging.sh"; then
+    echo "ERROR: could not break the namespace map in a copy of resign-staging.sh" >&2
+    exit 1
+  fi
+  if BAD_LOG="$(RESIGN_SCRIPT="${BAD_MAP_SCRIPTS}/resign-staging.sh" resign_on "${TMP_DIR}/out-recovered" "$EPH_REPO_NEWEST_REVOKED" "${TMP_DIR}/out-should-fail-bad-map" 2>&1)"; then
+    echo "ERROR: resign-staging.sh must refuse to publish with a broken namespace map while the newest release is revoked" >&2
+    exit 1
+  fi
+  if [[ "$BAD_LOG" != *"invalid namespace map"* || "$BAD_LOG" == *"::error::Release"* ]]; then
+    printf '%s\n' "$BAD_LOG" >&2
+    echo "ERROR: a broken namespace map was excused or refused for the wrong reason" >&2
+    exit 1
+  fi
+  echo "OK: a newest release that is not revoked and does not render, a fallback with a tampered or missing chart, and a broken namespace map are still refused"
 
   # The re-sign job publishes both revocations, one after the other.
   NEWEST_LOG="$(resign_on "${TMP_DIR}/out-recovered" "$EPH_REPO_NEWEST_REVOKED" "${TMP_DIR}/out-newest-revoked" 2>&1)" || {
@@ -2011,6 +2035,57 @@ PY
     exit 1
   fi
   assert_revocations_published "${TMP_DIR}/out-newest-revoked" 3 "$NEWEST_LIST_VER" "1 ${NEWEST_LIST_VER}"
+
+  # The check of the release left renders with the map it is given, and refuses
+  # a broken one instead of excusing the release.
+  if BAD_LOG="$(run_verify_committed \
+    -render-release-left "${TMP_DIR}/out-newest-revoked/staging" \
+    -namespace-map "isuer=allodium-dataplane-issuer,storage=allodium-dataplane-storage,compute=allodium-dataplane-compute")"; then
+    printf '%s\n' "$BAD_LOG" >&2
+    echo "ERROR: -render-release-left must refuse a broken namespace map" >&2
+    exit 1
+  fi
+  if [[ "$BAD_LOG" != *"invalid namespace map"* || "$BAD_LOG" == *"::error::"* ]]; then
+    printf '%s\n' "$BAD_LOG" >&2
+    echo "ERROR: -render-release-left excused a broken namespace map or refused it for the wrong reason" >&2
+    exit 1
+  fi
+
+  # A hold on the release installs fall back to, while the newest release is
+  # revoked: the hold and the revocation both publish, and a poll reports held.
+  FALLBACK_HEX="$(release_hex "$EPH_REPO_NEWEST_REVOKED" 0.0.1-staging.2)"
+  mkdir -p "${TMP_DIR}/holds-fallback/staging/holds"
+  (
+    cd "$DATAPLANE_DIR"
+    go run "${TMP_DIR}/sign_targets.go" \
+      sign-raw-hold \
+      "${TMP_DIR}/holds-fallback/staging/holds/${FALLBACK_HEX}.json" \
+      "sha256:${FALLBACK_HEX}" \
+      "hold on the release left after the revocation" \
+      "${KEYS_DIR}/t1.pem"
+  )
+  HELD_LOG="$(resign_on "${TMP_DIR}/out-recovered" "$EPH_REPO_NEWEST_REVOKED" "${TMP_DIR}/out-newest-revoked-held" --holds-dir "${TMP_DIR}/holds-fallback" 2>&1)" || {
+    printf '%s\n' "$HELD_LOG" >&2
+    echo "ERROR: a hold on the release left must not stop the revocation of the newest release" >&2
+    exit 1
+  }
+  if [[ "$HELD_LOG" != *"reason=held"* || "$HELD_LOG" != *"::error::Release 0.0.1-staging.3 is revoked, and 0.0.1-staging.2"*"does not render"*"unmapped component namespace"* ]]; then
+    printf '%s\n' "$HELD_LOG" >&2
+    echo "ERROR: expected the held path and the report on the release left that does not render" >&2
+    exit 1
+  fi
+  if [[ ! -f "${TMP_DIR}/out-newest-revoked-held/staging/holds/${FALLBACK_HEX}.json" ]]; then
+    echo "ERROR: expected the hold on the release left to be published" >&2
+    exit 1
+  fi
+  assert_revocations_published "${TMP_DIR}/out-newest-revoked-held" 3 "$NEWEST_LIST_VER" "1 ${NEWEST_LIST_VER}"
+  run_verify_committed \
+    -verify-release-held "${TMP_DIR}/out-newest-revoked-held/staging" \
+    -expected-held-digest "sha256:${FALLBACK_HEX}" \
+    -pinned-root "${TMP_DIR}/out-newest-revoked-held/staging/metadata/1.root.json" >/dev/null || {
+    echo "ERROR: a poll of the feed must report the release left as held" >&2
+    exit 1
+  }
 
   ALL_LOG="$(resign_on "${TMP_DIR}/out-newest-revoked" "$EPH_REPO_ALL_REVOKED" "${TMP_DIR}/out-all-revoked" 2>&1)" || {
     printf '%s\n' "$ALL_LOG" >&2
@@ -2041,7 +2116,7 @@ PY
     exit 1
   }
   printf '%s\n' "$POLL_LOG"
-  echo "OK: revoking the newest release, then every release, published with an error annotation, and a poll refuses with the reason revoked"
+  echo "OK: revoking the newest release (also with the release left held), then every release, published with an error annotation, and a poll refuses with the reason revoked"
 
   # The signature, rollback and freshness checks still stop a bad feed.
   # Bad signature: a revocation list whose signature does not verify.

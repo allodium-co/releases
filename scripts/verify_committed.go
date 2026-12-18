@@ -61,6 +61,7 @@ func main() {
 	verifyRefusedFeed := flag.String("verify-release-refused", "", "feed directory to verify release-verifier PollOnce refuses with -expected-reason")
 	expectedReason := flag.String("expected-reason", "", "expected refusal reason for -verify-release-refused")
 	renderReleaseLeftFeed := flag.String("render-release-left", "", "assembled feed directory whose newest release is revoked: render the release installs fall back to")
+	namespaceMap := flag.String("namespace-map", "", "release-verifier --namespace-map value (role=namespace,...) for -render-release-left")
 	verifyHoldsIndexFeed := flag.String("verify-holds-index", "", "assembled feed directory to verify snapshot holds-index.json and retained snapshot/index versions")
 	flag.Parse()
 
@@ -94,7 +95,7 @@ func main() {
 	}
 
 	if strings.TrimSpace(*renderReleaseLeftFeed) != "" {
-		if err := renderFeedReleaseLeft(*renderReleaseLeftFeed, *pinnedRootPath, *channelStr, *minSeq); err != nil {
+		if err := renderFeedReleaseLeft(*renderReleaseLeftFeed, *pinnedRootPath, *channelStr, *minSeq, *namespaceMap); err != nil {
 			fmt.Fprintf(os.Stderr, "render of the release left failed: %v\n", err)
 			os.Exit(1)
 		}
@@ -458,7 +459,13 @@ func checkChartsIntact(repoDir string, manifest release.Manifest) error {
 // revoked. The re-sign job calls it after release-verifier render failed, and
 // it succeeds only when that release cannot render here and its charts are
 // intact, so the revocation is reported and still published.
-func renderFeedReleaseLeft(feedDir, pinnedPath, channelStr string, minSeq int64) error {
+func renderFeedReleaseLeft(feedDir, pinnedPath, channelStr string, minSeq int64, rawNamespaceMap string) error {
+	// Render with the map the job gave release-verifier render, so a broken map
+	// fails here instead of being excused as a release that cannot render.
+	nsMap, err := parseNamespaceMap(rawNamespaceMap)
+	if err != nil {
+		return err
+	}
 	if pinnedPath == "" {
 		pinnedPath = filepath.Join(feedDir, "metadata", "1.root.json")
 	}
@@ -491,7 +498,7 @@ func renderFeedReleaseLeft(feedDir, pinnedPath, channelStr string, minSeq int64)
 	if entry, ok := res.Revocations.Lookup(newestDigest); ok && entry.Version != "" {
 		revoked = entry.Version
 	}
-	rendered, err := verifyLatestCharts(feedDir, res.Manifest)
+	rendered, err := renderCharts(feedDir, res.Manifest, nsMap)
 	if err != nil {
 		return reportFallbackRenderError(feedDir, revoked, res.Manifest, err)
 	}
@@ -1163,6 +1170,30 @@ func (s *memReleaseStore) Delete(_ context.Context, name string) error {
 	return nil
 }
 
+// parseNamespaceMap parses a release-verifier --namespace-map value
+// (role=namespace,...) and checks it covers exactly the namespace roles.
+func parseNamespaceMap(raw string) (map[string]string, error) {
+	if strings.TrimSpace(raw) == "" {
+		return nil, fmt.Errorf("%w: -namespace-map is required", releaseverifier.ErrInvalidNamespaceMap)
+	}
+	out := make(map[string]string)
+	for _, entry := range strings.Split(raw, ",") {
+		role, ns, ok := strings.Cut(strings.TrimSpace(entry), "=")
+		role, ns = strings.TrimSpace(role), strings.TrimSpace(ns)
+		if !ok || role == "" || ns == "" {
+			return nil, fmt.Errorf("%w: invalid namespace mapping %q (expected role=namespace)", releaseverifier.ErrInvalidNamespaceMap, entry)
+		}
+		if _, dup := out[role]; dup {
+			return nil, fmt.Errorf("%w: duplicate namespace mapping for role %q", releaseverifier.ErrInvalidNamespaceMap, role)
+		}
+		out[role] = ns
+	}
+	if err := releaseverifier.ValidateNamespaceMap(out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func defaultStagingNamespaceMap() map[string]string {
 	return map[string]string{
 		releaseverifier.NamespaceRoleIssuer:  "allodium-dataplane-issuer",
@@ -1685,6 +1716,10 @@ func verifyTargets(
 }
 
 func verifyLatestCharts(repoDir string, manifest release.Manifest) (int, error) {
+	return renderCharts(repoDir, manifest, defaultStagingNamespaceMap())
+}
+
+func renderCharts(repoDir string, manifest release.Manifest, nsMap map[string]string) (int, error) {
 	hasChart := false
 	for _, comp := range manifest.Components {
 		if comp.Chart != nil {
@@ -1697,7 +1732,7 @@ func verifyLatestCharts(repoDir string, manifest release.Manifest) (int, error) 
 	}
 	src := releaseverifier.NewRepoChartSource(releasetrust.NewFSRepository(os.DirFS(repoDir)), "charts")
 	objs, err := releaseverifier.RenderManifest(context.Background(), manifest, src, releaseverifier.RenderOptions{
-		NamespaceMap: defaultStagingNamespaceMap(),
+		NamespaceMap: nsMap,
 	})
 	if err != nil {
 		return 0, fmt.Errorf("render charts for %s (seq %d): %w", manifest.Version, manifest.Sequence, err)

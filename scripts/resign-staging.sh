@@ -27,6 +27,9 @@ SNAPSHOT_EXPIRES_DAYS=30
 MAX_TIMESTAMP_EXPIRES_DAYS=2
 TIMESTAMP_EXPIRES_DAYS=2
 MIN_FRESHNESS_HOURS=72
+# The namespace map every render in this script uses, release-verifier render
+# and the check of a release left after a revocation alike.
+STAGING_NAMESPACE_MAP="issuer=allodium-dataplane-issuer,storage=allodium-dataplane-storage,compute=allodium-dataplane-compute"
 OFFLINE_MIN_DAYS=14
 ALLOW_INITIAL_404=0
 OUT_VERSION_FILE=""
@@ -711,7 +714,7 @@ if [[ -n "$RENDER_FEED_DIR" ]]; then
     --pinned-root "${RENDER_FEED_DIR}/metadata/1.root.json" \
     --channel stable \
     --min-sequence 1 \
-    --namespace-map issuer=allodium-dataplane-issuer,storage=allodium-dataplane-storage,compute=allodium-dataplane-compute)"
+    --namespace-map "$STAGING_NAMESPACE_MAP")"
   RENDER_RC=$?
   set -e
   if [[ "$RENDER_RC" -eq 0 && -z "${RENDERED_YAML}" ]]; then
@@ -723,7 +726,8 @@ if [[ -n "$RENDER_FEED_DIR" ]]; then
     # revoked, the release installs fall back to may be one that cannot render
     # here; that is reported and the revocation published anyway. A chart that
     # is missing or does not match its digest still stops the publish.
-    if [[ -z "$(newest_release_revoked "${OUT_DIR}/staging")" ]]; then
+    # Exit code 2 is a usage or configuration error, never the release's fault.
+    if [[ "$RENDER_RC" -ne 1 || -z "$(newest_release_revoked "${OUT_DIR}/staging")" ]]; then
       exit "$RENDER_RC"
     fi
     echo "==> Newest release is revoked; checking why the release left does not render"
@@ -733,6 +737,7 @@ if [[ -n "$RENDER_FEED_DIR" ]]; then
       cd "$DATAPLANE_DIR"
       CGO_ENABLED=0 go run "./$(basename "$VERIFY_TMP")" \
         -render-release-left "${RENDER_FEED_DIR}" \
+        -namespace-map "$STAGING_NAMESPACE_MAP" \
         -pinned-root "${RENDER_FEED_DIR}/metadata/1.root.json"
     )
     rm -rf "$VERIFY_TMP"
