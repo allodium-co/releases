@@ -30,6 +30,52 @@ from an Actions artifact without creating commits.
 root rotation (`2.root.json`) switches `mode` to `"required"` with pinned
 `policy` and `submit_keys` once Sigsum log submission is enabled.
 
+## Adding a platform release
+
+A platform release comes from a dataplane `v*.*.*` tag. The tag's
+`publish-charts.yml` run pushes the images and charts to GHCR and uploads the
+unsigned manifest and its chart archives as the `release-<version>` workflow
+artifact. Staging serves only the `stable` channel, so a prerelease version is
+added there too. The tooling would put it on `beta` by default, so write the
+manifest again with `CHANNEL=stable` from the same archives, in a dataplane
+checkout at the tag:
+
+```bash
+gh run download <run-id> -R allodium-co/dataplane -n release-<version> -D /tmp/release-<version>
+VERSION=<version> CHANNEL=stable scripts/release-manifest.sh \
+  /tmp/release-<version>/charts /tmp/release-<version>-stable
+```
+
+The second manifest must differ from the artifact's only in `channel`, and the
+chart archives must be the same bytes. Then, in this repository, with the
+`allodium-release` CLI built from the dataplane commit that
+`verify-staging.yml` pins:
+
+1. Copy the archives to `staging/charts/`, and add the release. This writes
+   `targets/releases/stable/<version>.json`, its `<sha256>.<version>.json` copy,
+   and the next `metadata/<N>.targets.json` and `targets.json`, unsigned:
+
+   ```bash
+   allodium-release add-release --repo staging --manifest /tmp/release-<version>-stable/release-manifest.json
+   ```
+
+2. Open a pull request with those files. `Verify staging metadata` fails until
+   `targets` carries its threshold of signatures.
+3. Each targets signer reviews with `allodium-release diff --repo staging`, then
+   signs on the pull request's branch:
+
+   ```bash
+   allodium-release sign targets --repo staging --key <key spec>
+   ```
+
+   This adds a signature to the newest `metadata/<N>.targets.json` and to
+   `targets.json`, and changes nothing else. Push after each signature.
+4. Once the check passes, merge. The re-sign job publishes the release.
+
+A fix that goes to two supported minor versions goes in one pull request. Add
+the older minor's release first and the newer one's second. Each `add-release`
+writes a new targets version, so the signers sign once, after both are added.
+
 ## Verifying locally
 
 Verify the published feed with the dataplane verifier:

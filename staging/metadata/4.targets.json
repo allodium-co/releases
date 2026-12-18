@@ -1,0 +1,66 @@
+{
+	"signatures": [],
+	"signed": {
+		"_type": "targets",
+		"expires": "2027-06-16T17:56:22Z",
+		"spec_version": "1.0.37",
+		"targets": {
+			"releases/stable/0.0.1-staging.1.json": {
+				"custom": {
+					"schema": 1,
+					"version": "0.0.1-staging.1",
+					"sequence": 1,
+					"channel": "stable",
+					"kind": "feature",
+					"requires_updater": 1
+				},
+				"hashes": {
+					"sha256": "94a17d56e16be156385b82ebfb7f476e1248729fa9ac14f38790438f91a204d1"
+				},
+				"length": 683
+			},
+			"releases/stable/0.0.1-staging.2.json": {
+				"custom": {
+					"schema": 1,
+					"version": "0.0.1-staging.2",
+					"sequence": 2,
+					"channel": "stable",
+					"kind": "feature",
+					"requires_updater": 1
+				},
+				"hashes": {
+					"sha256": "99d79a7b570f470438d581ab8f484d8e9e69e33a976bcb90f18d424694d67716"
+				},
+				"length": 705
+			},
+			"releases/stable/0.0.1-staging.3.json": {
+				"custom": {
+					"schema": 1,
+					"version": "0.0.1-staging.3",
+					"sequence": 3,
+					"channel": "stable",
+					"kind": "feature",
+					"requires_updater": 1
+				},
+				"hashes": {
+					"sha256": "b11b8fed723909e71a78709a50768d5a9387ac9114a508807bfdbfa1a3392c00"
+				},
+				"length": 708
+			},
+			"releases/stable/0.4.0-rc.2.json": {
+				"custom": {
+					"schema": 1,
+					"version": "0.4.0-rc.2",
+					"sequence": 1797615921,
+					"channel": "stable",
+					"requires_updater": 2
+				},
+				"hashes": {
+					"sha256": "eebdd1fcee81e0be4b73daaa858cab9fa353c69b986997454fdacafba03dcdc5"
+				},
+				"length": 9349
+			}
+		},
+		"version": 4
+	}
+}
