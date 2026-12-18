@@ -72,9 +72,16 @@ chart archives must be the same bytes. Then, in this repository, with the
    `targets.json`, and changes nothing else. Push after each signature.
 4. Once the check passes, merge. The re-sign job publishes the release.
 
-A fix that goes to two supported minor versions goes in one pull request. Add
-the older minor's release first and the newer one's second. Each `add-release`
-writes a new targets version, so the signers sign once, after both are added.
+A fix that goes to two supported minor versions goes in one pull request.
+
+- **Tag the older minor first.** A release's sequence is its tag's date. An
+  install without a release picks the highest sequence, so the newer minor
+  must get the higher one.
+- **Add the releases in sequence order, which is the older minor first.**
+  `add-release` refuses a release whose sequence is not higher than every
+  release already listed.
+- **Sign once, after both are added.** Each `add-release` writes a new targets
+  version, so the signers sign only the last one.
 
 ## Verifying locally
 
