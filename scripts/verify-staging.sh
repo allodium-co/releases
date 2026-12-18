@@ -1966,8 +1966,14 @@ PY
   add_release_like "$EPH_REPO_BAD_CHART" 0.0.1-staging.3 0.0.1-staging.4 4
   revoke_release "$EPH_REPO_BAD_CHART" 0.0.1-staging.4 4 3
   printf 'x' >> "${EPH_REPO_BAD_CHART}/charts/allodium-dataplane-compute-0.0.1-staging.3.tgz"
+  # The release left names an unmapped namespace and its chart was tampered with:
+  # rendering stops at the namespace, so the chart must be checked on its own.
+  EPH_REPO_BAD_UNRENDERABLE_CHART="${TMP_DIR}/repo-fallback-unrenderable-bad-chart"
+  cp -R "$EPH_REPO_NEWEST_REVOKED" "$EPH_REPO_BAD_UNRENDERABLE_CHART"
+  printf 'x' >> "${EPH_REPO_BAD_UNRENDERABLE_CHART}/charts/allodium-dataplane-compute-0.0.1-staging.2.tgz"
   for bad_case in "${EPH_REPO_BAD_NEWEST}:unmapped component namespace" \
-                  "${EPH_REPO_BAD_CHART}:chart archive digest does not match manifest"; do
+                  "${EPH_REPO_BAD_CHART}:has a broken chart: component compute: chart archive digest does not match manifest" \
+                  "${EPH_REPO_BAD_UNRENDERABLE_CHART}:has a broken chart: component compute: chart archive digest does not match manifest"; do
     bad_repo="${bad_case%%:*}"
     want_err="${bad_case#*:}"
     if BAD_LOG="$(verify_committed_log "$bad_repo")"; then
@@ -1991,7 +1997,7 @@ PY
       exit 1
     fi
   done
-  echo "OK: a newest release that is not revoked and does not render, and a fallback with a tampered chart, are still refused"
+  echo "OK: a newest release that is not revoked and does not render, and a fallback with a tampered chart, rendering or not, are still refused"
 
   # The re-sign job publishes both revocations, one after the other.
   NEWEST_LOG="$(resign_on "${TMP_DIR}/out-recovered" "$EPH_REPO_NEWEST_REVOKED" "${TMP_DIR}/out-newest-revoked" 2>&1)" || {
@@ -2125,7 +2131,8 @@ PY
       echo "ERROR: the stateful upgrade check refused a ${bad_case} for the wrong reason (want ${want_reason})" >&2
       exit 1
     fi
-    if POLL_LOG="$(run_verify_committed \
+    # Without verifier state a rollback is not visible to a single poll.
+    if [[ "$bad_case" != "rollback" ]] && POLL_LOG="$(run_verify_committed \
       -verify-release-refused "$STATEFUL_BAD_DIR" \
       -expected-reason revoked \
       -pinned-root "${TMP_DIR}/out-all-revoked/staging/metadata/1.root.json")"; then

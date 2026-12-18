@@ -406,7 +406,7 @@ func renderReleaseLeft(repoDir string, channel release.Channel, rel channelRelea
 		return rendered, err
 	}
 	if err != nil {
-		return 0, reportFallbackRenderError(rel.newest.Version, rel.left.Version, err)
+		return 0, reportFallbackRenderError(repoDir, rel.newest.Version, *rel.left, err)
 	}
 	fmt.Printf("Release %s is revoked; installs fall back to %s (seq %d), which renders.\n", rel.newest.Version, rel.left.Version, rel.left.Sequence)
 	return rendered, nil
@@ -417,14 +417,39 @@ func renderReleaseLeft(repoDir string, channel release.Channel, rel channelRelea
 // revocation. A release that cannot render for this installation, such as one
 // naming a namespace the namespace map does not cover, is reported only. A
 // chart that is missing or does not match its digest, or a broken namespace
-// map, is a fault in the feed itself and still fails.
-func reportFallbackRenderError(revoked, left string, err error) error {
-	if errors.Is(err, releaseverifier.ErrChartDigestMismatch) ||
-		errors.Is(err, releaseverifier.ErrChartFetch) ||
-		errors.Is(err, releaseverifier.ErrInvalidNamespaceMap) {
-		return fmt.Errorf("release %s is revoked, and %s, the release installs fall back to, has a broken chart: %w", revoked, left, err)
+// map, is a fault in the feed itself and still fails. Rendering stops at the
+// first error, often before any chart is fetched, so every chart of the release
+// left is checked against its digest here.
+func reportFallbackRenderError(repoDir, revoked string, left release.Manifest, err error) error {
+	if errors.Is(err, releaseverifier.ErrInvalidNamespaceMap) {
+		return fmt.Errorf("render %s with the staging namespace map: %w", left.Version, err)
 	}
-	fmt.Printf("::error::Release %s is revoked, and %s, the release installs fall back to, does not render: %v\n", revoked, left, err)
+	if chartErr := checkChartsIntact(repoDir, left); chartErr != nil {
+		err = chartErr
+	}
+	if errors.Is(err, releaseverifier.ErrChartDigestMismatch) || errors.Is(err, releaseverifier.ErrChartFetch) {
+		return fmt.Errorf("release %s is revoked, and %s, the release installs fall back to, has a broken chart: %w", revoked, left.Version, err)
+	}
+	fmt.Printf("::error::Release %s is revoked, and %s, the release installs fall back to, does not render: %v\n", revoked, left.Version, err)
+	return nil
+}
+
+// checkChartsIntact fetches every chart a release names from the repository
+// and checks it against the digest in the manifest.
+func checkChartsIntact(repoDir string, manifest release.Manifest) error {
+	src := releaseverifier.NewRepoChartSource(releasetrust.NewFSRepository(os.DirFS(repoDir)), "charts")
+	for _, comp := range manifest.Components {
+		if comp.Chart == nil {
+			continue
+		}
+		raw, err := src.FetchChart(context.Background(), *comp.Chart)
+		if err != nil {
+			return fmt.Errorf("component %s: %w", comp.Name, err)
+		}
+		if err := releaseverifier.VerifyChartBytes(*comp.Chart, raw); err != nil {
+			return fmt.Errorf("component %s: %w", comp.Name, err)
+		}
+	}
 	return nil
 }
 
@@ -468,7 +493,7 @@ func renderFeedReleaseLeft(feedDir, pinnedPath, channelStr string, minSeq int64)
 	}
 	rendered, err := verifyLatestCharts(feedDir, res.Manifest)
 	if err != nil {
-		return reportFallbackRenderError(revoked, res.Manifest.Version, err)
+		return reportFallbackRenderError(feedDir, revoked, res.Manifest, err)
 	}
 	// Only a release that cannot render excuses a failed release-verifier render.
 	return fmt.Errorf("release %s is revoked, and %s, the release installs fall back to, renders %d objects here, so the failed render has another cause", revoked, res.Manifest.Version, rendered)
