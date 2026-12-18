@@ -1,0 +1,301 @@
+{
+  "schema": 1,
+  "version": "0.4.0-rc.2",
+  "sequence": 1797615921,
+  "channel": "stable",
+  "source": {
+    "repo": "allodium-co/dataplane",
+    "tag": "v0.4.0-rc.2",
+    "commit": "919bb5d0f8f9a51d26563e3752eafcd9e9535352"
+  },
+  "requires": {
+    "updater": 2,
+    "crd_revision": 24,
+    "config_schema": 1
+  },
+  "components": [
+    {
+      "name": "issuer",
+      "module": "base",
+      "namespace": "issuer",
+      "chart": {
+        "name": "allodium-dataplane-issuer",
+        "version": "0.4.0-rc.2",
+        "digest": "sha256:ca9c7bca9f4897dbaa63be0aa5b726bc9f877964644e25ac5b8cf93278a2ebba"
+      },
+      "images": [
+        {
+          "name": "issuer",
+          "digest": "sha256:29f8679845fd437ee3292e69b66aa723c94b613770ef8edf4321ddb493ed4498",
+          "origin": "first-party"
+        },
+        {
+          "name": "valkey",
+          "digest": "sha256:2602ace2be6569bc2bbb06f873776516ab9089821525be34f4305c67eb9db02a",
+          "origin": "third-party",
+          "upstream": "valkey/valkey@sha256:2602ace2be6569bc2bbb06f873776516ab9089821525be34f4305c67eb9db02a"
+        }
+      ]
+    },
+    {
+      "name": "storage",
+      "module": "base",
+      "namespace": "storage",
+      "chart": {
+        "name": "allodium-dataplane-storage",
+        "version": "0.4.0-rc.2",
+        "digest": "sha256:7dad83ff92189455dbb5a1388befad48b8061b4f4788424f67c79a960505cd54"
+      },
+      "images": [
+        {
+          "name": "postgres",
+          "digest": "sha256:c0e9c0e9bac7e4c1834b698217a03ee5c708de30d313c84a506972de0e24b059",
+          "origin": "third-party",
+          "upstream": "postgres@sha256:c0e9c0e9bac7e4c1834b698217a03ee5c708de30d313c84a506972de0e24b059"
+        },
+        {
+          "name": "query-log",
+          "digest": "sha256:3a32b9398de64035b43e81c33c0b8ff40f3adc73287bc5e4248c423dc2cce997",
+          "origin": "first-party"
+        }
+      ]
+    },
+    {
+      "name": "compute",
+      "module": "base",
+      "namespace": "compute",
+      "chart": {
+        "name": "allodium-dataplane-compute",
+        "version": "0.4.0-rc.2",
+        "digest": "sha256:9fda451b1c3d4419ea402f62ae4c27756c71566554a0812df0f9b4984f8163fe"
+      },
+      "images": [
+        {
+          "name": "allodium-agent",
+          "digest": "sha256:b65465eda83197a066b1490577dfef05d1029559e38ed4331e7d4243e01f9c31",
+          "origin": "first-party"
+        },
+        {
+          "name": "alpine-curl",
+          "digest": "sha256:94e16c727ef767dab178bef606f2616c26a5bc16f94c01307b6c8aa74a8eac84",
+          "origin": "third-party",
+          "upstream": "alpine/curl@sha256:94e16c727ef767dab178bef606f2616c26a5bc16f94c01307b6c8aa74a8eac84"
+        },
+        {
+          "name": "busybox",
+          "digest": "sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662",
+          "origin": "third-party",
+          "upstream": "busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662"
+        },
+        {
+          "name": "envoy",
+          "digest": "sha256:caa5b411be1633b90023592a34a7e010c933d6e60206c758f631485e53006865",
+          "origin": "third-party",
+          "upstream": "envoyproxy/envoy@sha256:caa5b411be1633b90023592a34a7e010c933d6e60206c758f631485e53006865"
+        },
+        {
+          "name": "marimo",
+          "digest": "sha256:94810eefcfa892a19e802766bf24072f5384e21345fef84a70586b164dbadc3d",
+          "origin": "first-party"
+        },
+        {
+          "name": "otel-collector",
+          "digest": "sha256:e40d61f10c9a617cca1ffd1be4d7e2b3a4b0f0001798ff07e58cabe82e618cea",
+          "origin": "third-party",
+          "upstream": "otel/opentelemetry-collector-contrib@sha256:e40d61f10c9a617cca1ffd1be4d7e2b3a4b0f0001798ff07e58cabe82e618cea"
+        },
+        {
+          "name": "polaris",
+          "digest": "sha256:f2a9a03f4e6ef40045c629bbd0d83d404f638e5900759438f5f4b6711a93d61c",
+          "origin": "third-party",
+          "upstream": "apache/polaris@sha256:f2a9a03f4e6ef40045c629bbd0d83d404f638e5900759438f5f4b6711a93d61c"
+        },
+        {
+          "name": "polaris-admin-tool",
+          "digest": "sha256:813fddcd6e335e31e754d50fd47c3a3fb3e7fbbd20f015556a45990152c57e56",
+          "origin": "third-party",
+          "upstream": "apache/polaris-admin-tool@sha256:813fddcd6e335e31e754d50fd47c3a3fb3e7fbbd20f015556a45990152c57e56"
+        },
+        {
+          "name": "postgres",
+          "digest": "sha256:c0e9c0e9bac7e4c1834b698217a03ee5c708de30d313c84a506972de0e24b059",
+          "origin": "third-party",
+          "upstream": "postgres@sha256:c0e9c0e9bac7e4c1834b698217a03ee5c708de30d313c84a506972de0e24b059"
+        },
+        {
+          "name": "query-log",
+          "digest": "sha256:3a32b9398de64035b43e81c33c0b8ff40f3adc73287bc5e4248c423dc2cce997",
+          "origin": "first-party"
+        },
+        {
+          "name": "spark-connect",
+          "digest": "sha256:8de8faa7ddb555d734a1ea3de8ae8ccb835bed07132dbc4ac3fc6a18c3137412",
+          "origin": "first-party"
+        },
+        {
+          "name": "trino",
+          "digest": "sha256:0d22d9d4333a49dbb3194118d9a14e6726ed90f7eb76afdfe883df90a8b6ece1",
+          "origin": "third-party",
+          "upstream": "trinodb/trino@sha256:0d22d9d4333a49dbb3194118d9a14e6726ed90f7eb76afdfe883df90a8b6ece1"
+        },
+        {
+          "name": "trino-opa",
+          "digest": "sha256:12cecac5a174368f7d3f09d3a19d040ebe0c91d576e520335ae7a985a26e39d3",
+          "origin": "third-party",
+          "upstream": "openpolicyagent/opa@sha256:12cecac5a174368f7d3f09d3a19d040ebe0c91d576e520335ae7a985a26e39d3"
+        },
+        {
+          "name": "valkey",
+          "digest": "sha256:2602ace2be6569bc2bbb06f873776516ab9089821525be34f4305c67eb9db02a",
+          "origin": "third-party",
+          "upstream": "valkey/valkey@sha256:2602ace2be6569bc2bbb06f873776516ab9089821525be34f4305c67eb9db02a"
+        }
+      ]
+    }
+  ],
+  "steps": [
+    {
+      "name": "issuer-jwks-tls-init",
+      "kind": "job",
+      "component": "issuer",
+      "job": "issuer-jwks-tls-init-0-4-0-rc-2",
+      "timeout_seconds": 120
+    },
+    {
+      "name": "issuer-service-accounts-init",
+      "kind": "job",
+      "component": "issuer",
+      "job": "issuer-service-accounts-init-0-4-0-rc-2",
+      "timeout_seconds": 120
+    },
+    {
+      "name": "issuer-signing-key-init",
+      "kind": "job",
+      "component": "issuer",
+      "job": "issuer-signing-key-init-0-4-0-rc-2",
+      "timeout_seconds": 120
+    },
+    {
+      "name": "issuer-valkey-init",
+      "kind": "job",
+      "component": "issuer",
+      "job": "issuer-valkey-init-0-4-0-rc-2",
+      "timeout_seconds": 120
+    },
+    {
+      "name": "issuer-apply",
+      "kind": "apply",
+      "component": "issuer",
+      "timeout_seconds": 300
+    },
+    {
+      "name": "issuer-wait",
+      "kind": "wait",
+      "component": "issuer",
+      "timeout_seconds": 300
+    },
+    {
+      "name": "postgres-role-secrets",
+      "kind": "job",
+      "component": "storage",
+      "job": "postgres-role-secrets-0-4-0-rc-2",
+      "timeout_seconds": 120
+    },
+    {
+      "name": "storage-apply",
+      "kind": "apply",
+      "component": "storage",
+      "timeout_seconds": 300
+    },
+    {
+      "name": "storage-wait",
+      "kind": "wait",
+      "component": "storage",
+      "timeout_seconds": 300
+    },
+    {
+      "name": "postgres-setup",
+      "kind": "job",
+      "component": "storage",
+      "job": "postgres-setup-0-4-0-rc-2",
+      "timeout_seconds": 900
+    },
+    {
+      "name": "polaris-catalog-credentials-init",
+      "kind": "job",
+      "component": "compute",
+      "job": "polaris-catalog-credentials-init-0-4-0-rc-2",
+      "timeout_seconds": 120
+    },
+    {
+      "name": "agent-trino-internal-init",
+      "kind": "job",
+      "component": "compute",
+      "job": "agent-trino-internal-init-0-4-0-rc-2",
+      "timeout_seconds": 120
+    },
+    {
+      "name": "gateway-mask-salt-init",
+      "kind": "job",
+      "component": "compute",
+      "job": "gateway-mask-salt-init-0-4-0-rc-2",
+      "timeout_seconds": 120
+    },
+    {
+      "name": "gateway-valkey-init",
+      "kind": "job",
+      "component": "compute",
+      "job": "gateway-valkey-init-0-4-0-rc-2",
+      "timeout_seconds": 120
+    },
+    {
+      "name": "polaris-schema-bootstrap",
+      "kind": "job",
+      "component": "compute",
+      "job": "polaris-schema-bootstrap-0-4-0-rc-2",
+      "timeout_seconds": 300
+    },
+    {
+      "name": "compute-apply",
+      "kind": "apply",
+      "component": "compute",
+      "timeout_seconds": 300
+    },
+    {
+      "name": "polaris-bootstrap",
+      "kind": "job",
+      "component": "compute",
+      "job": "polaris-bootstrap-0-4-0-rc-2",
+      "timeout_seconds": 900
+    },
+    {
+      "name": "compute-wait",
+      "kind": "wait",
+      "component": "compute",
+      "timeout_seconds": 600
+    }
+  ],
+  "migrations": [
+    {
+      "id": "postgres-setup-030a17ed5108",
+      "component": "storage",
+      "database": "postgres",
+      "job": "postgres-setup-0-4-0-rc-2",
+      "class": "expand"
+    },
+    {
+      "id": "polaris-schema-v6",
+      "component": "compute",
+      "database": "polaris",
+      "job": "polaris-schema-bootstrap-0-4-0-rc-2",
+      "class": "irreversible"
+    }
+  ],
+  "rollout": {
+    "ring_delay_hours": {
+      "early": 0,
+      "late": 168,
+      "standard": 0
+    }
+  }
+}
