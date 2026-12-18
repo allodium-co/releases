@@ -1866,6 +1866,20 @@ PY
       exit 1
     }
   }
+  # add_release_like <repo> <source-version> <new-version> <sequence>: adds a
+  # release copied from a staging manifest and signs the new targets metadata.
+  add_release_like() {
+    jq --arg v "$3" --argjson s "$4" '.version = $v | .sequence = $s' \
+      "${REPO_ROOT}/staging/targets/releases/stable/$2.json" > "${TMP_DIR}/$3.json"
+    "$CLI_BIN" add-release --repo "$1" --manifest "${TMP_DIR}/$3.json" >/dev/null
+    local targets_ver
+    targets_ver="$(jq -r '.signed.version' "$1/metadata/targets.json")"
+    (
+      cd "$DATAPLANE_DIR"
+      go run "${TMP_DIR}/sign_targets.go" targets "$1/metadata/${targets_ver}.targets.json" "${KEYS_DIR}/t1.pem" "${KEYS_DIR}/t2.pem"
+    )
+    cp "$1/metadata/${targets_ver}.targets.json" "$1/metadata/targets.json"
+  }
   # verify_committed_log <repo>: the pull request check on a committed tree.
   verify_committed_log() {
     VERIFY_TMP="$(mktemp -d "${DATAPLANE_DIR}/.verify_committed.XXXXXX")"
@@ -1910,7 +1924,7 @@ PY
     echo "ERROR: the pull request check must not fail a tree whose newest release is revoked" >&2
     exit 1
   }
-  if [[ "$PR_LOG" != *"::error::"*"0.0.1-staging.3 is revoked"*"0.0.1-staging.2"*"does not render"* ]]; then
+  if [[ "$PR_LOG" != *"::error::"*"0.0.1-staging.3 is revoked"*"0.0.1-staging.2"*"does not render"*"unmapped component namespace"* ]]; then
     printf '%s\n' "$PR_LOG" >&2
     echo "ERROR: the pull request check must report that the release left after the revocation does not render" >&2
     exit 1
@@ -1941,13 +1955,51 @@ PY
   fi
   echo "OK: the pull request check renders the release installs fall back to and reports a revoked newest and an all-revoked channel"
 
+  # Only a revocation excuses a release that does not render. A newest release
+  # that is not revoked must render, and a fallback whose chart does not match
+  # its digest is a broken feed, in the pull request check and the re-sign job.
+  EPH_REPO_BAD_NEWEST="${TMP_DIR}/repo-newest-does-not-render"
+  cp -R "$EPH_REPO" "$EPH_REPO_BAD_NEWEST"
+  add_release_like "$EPH_REPO_BAD_NEWEST" 0.0.1-staging.2 0.0.1-staging.4 4
+  EPH_REPO_BAD_CHART="${TMP_DIR}/repo-fallback-bad-chart"
+  cp -R "$EPH_REPO" "$EPH_REPO_BAD_CHART"
+  add_release_like "$EPH_REPO_BAD_CHART" 0.0.1-staging.3 0.0.1-staging.4 4
+  revoke_release "$EPH_REPO_BAD_CHART" 0.0.1-staging.4 4 3
+  printf 'x' >> "${EPH_REPO_BAD_CHART}/charts/allodium-dataplane-compute-0.0.1-staging.3.tgz"
+  for bad_case in "${EPH_REPO_BAD_NEWEST}:unmapped component namespace" \
+                  "${EPH_REPO_BAD_CHART}:chart archive digest does not match manifest"; do
+    bad_repo="${bad_case%%:*}"
+    want_err="${bad_case#*:}"
+    if BAD_LOG="$(verify_committed_log "$bad_repo")"; then
+      printf '%s\n' "$BAD_LOG" >&2
+      echo "ERROR: the pull request check must fail $(basename "$bad_repo")" >&2
+      exit 1
+    fi
+    if [[ "$BAD_LOG" != *"$want_err"* ]]; then
+      printf '%s\n' "$BAD_LOG" >&2
+      echo "ERROR: the pull request check failed $(basename "$bad_repo") for the wrong reason (want: ${want_err})" >&2
+      exit 1
+    fi
+    if BAD_LOG="$(resign_on "${TMP_DIR}/out-recovered" "$bad_repo" "${TMP_DIR}/out-should-fail-render" 2>&1)"; then
+      printf '%s\n' "$BAD_LOG" >&2
+      echo "ERROR: resign-staging.sh must refuse $(basename "$bad_repo")" >&2
+      exit 1
+    fi
+    if [[ "$BAD_LOG" != *"$want_err"* ]]; then
+      printf '%s\n' "$BAD_LOG" >&2
+      echo "ERROR: resign-staging.sh refused $(basename "$bad_repo") for the wrong reason (want: ${want_err})" >&2
+      exit 1
+    fi
+  done
+  echo "OK: a newest release that is not revoked and does not render, and a fallback with a tampered chart, are still refused"
+
   # The re-sign job publishes both revocations, one after the other.
   NEWEST_LOG="$(resign_on "${TMP_DIR}/out-recovered" "$EPH_REPO_NEWEST_REVOKED" "${TMP_DIR}/out-newest-revoked" 2>&1)" || {
     printf '%s\n' "$NEWEST_LOG" >&2
     echo "ERROR: revoking the newest release must publish even though the release left does not render" >&2
     exit 1
   }
-  if [[ "$NEWEST_LOG" != *"::error::"*"0.0.1-staging.2"*"does not render"* ]]; then
+  if [[ "$NEWEST_LOG" != *"::error::"*"0.0.1-staging.3 is revoked"*"0.0.1-staging.2"*"does not render"*"unmapped component namespace"* ]]; then
     printf '%s\n' "$NEWEST_LOG" >&2
     echo "ERROR: the re-sign job must report that the release left after the revocation does not render" >&2
     exit 1
@@ -2010,6 +2062,30 @@ PY
     echo "ERROR: rolling back the revocation list was refused for the wrong reason" >&2
     exit 1
   fi
+  # Rollback: dropping the revoked releases after clients saw them. The state
+  # kept from the all-revoked live feed holds 0.0.1-staging.3 as last seen, and
+  # its revocation lets installs fall back no lower than sequence 2.
+  EPH_REPO_DROPPED_REVOKED="${TMP_DIR}/repo-all-revoked-dropped"
+  cp -R "$EPH_REPO_ALL_REVOKED" "$EPH_REPO_DROPPED_REVOKED"
+  DROP_FROM_VER="$(jq -r '.signed.version' "${EPH_REPO_ALL_REVOKED}/metadata/targets.json")"
+  DROP_TO_VER=$((DROP_FROM_VER + 1))
+  jq --argjson v "$DROP_TO_VER" '.signed.version = $v
+      | del(.signed.targets["releases/stable/0.0.1-staging.2.json"], .signed.targets["releases/stable/0.0.1-staging.3.json"])' \
+    "${EPH_REPO_ALL_REVOKED}/metadata/targets.json" > "${EPH_REPO_DROPPED_REVOKED}/metadata/${DROP_TO_VER}.targets.json"
+  (
+    cd "$DATAPLANE_DIR"
+    go run "${TMP_DIR}/sign_targets.go" targets "${EPH_REPO_DROPPED_REVOKED}/metadata/${DROP_TO_VER}.targets.json" "${KEYS_DIR}/t1.pem" "${KEYS_DIR}/t2.pem"
+  )
+  cp "${EPH_REPO_DROPPED_REVOKED}/metadata/${DROP_TO_VER}.targets.json" "${EPH_REPO_DROPPED_REVOKED}/metadata/targets.json"
+  if BAD_LOG="$(resign_on "${TMP_DIR}/out-all-revoked" "$EPH_REPO_DROPPED_REVOKED" "${TMP_DIR}/out-should-fail-dropped-revoked" 2>&1)"; then
+    echo "ERROR: resign-staging.sh must refuse to drop releases clients saw on the all-revoked live feed" >&2
+    exit 1
+  fi
+  if [[ "$BAD_LOG" != *"channel max sequence 1 is below floor 2"* ]]; then
+    printf '%s\n' "$BAD_LOG" >&2
+    echo "ERROR: dropping releases after the all-revoked live feed was refused for the wrong reason" >&2
+    exit 1
+  fi
   # The same three checks on the stateful upgrade from the all-revoked live feed.
   STATEFUL_BAD_DIR="${TMP_DIR}/stateful-bad"
   for bad_case in bad-signature rollback expired-timestamp; do
@@ -2022,6 +2098,7 @@ PY
         want_reason="tampered|insufficient_signatures"
         ;;
       rollback)
+        # An older snapshot and timestamp than the verifier state holds.
         cp -R "${TMP_DIR}/out-newest-revoked/staging" "$STATEFUL_BAD_DIR"
         want_reason="rollback"
         ;;

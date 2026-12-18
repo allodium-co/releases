@@ -60,6 +60,7 @@ func main() {
 	expectedHeldDigest := flag.String("expected-held-digest", "", "expected held manifest digest (sha256:...) for -verify-release-held")
 	verifyRefusedFeed := flag.String("verify-release-refused", "", "feed directory to verify release-verifier PollOnce refuses with -expected-reason")
 	expectedReason := flag.String("expected-reason", "", "expected refusal reason for -verify-release-refused")
+	renderReleaseLeftFeed := flag.String("render-release-left", "", "assembled feed directory whose newest release is revoked: render the release installs fall back to")
 	verifyHoldsIndexFeed := flag.String("verify-holds-index", "", "assembled feed directory to verify snapshot holds-index.json and retained snapshot/index versions")
 	flag.Parse()
 
@@ -87,6 +88,14 @@ func main() {
 	if strings.TrimSpace(*verifyHeldFeed) != "" {
 		if err := verifyReleaseStatusHeld(*verifyHeldFeed, *pinnedRootPath, *channelStr, *minSeq, *expectedHeldDigest); err != nil {
 			fmt.Fprintf(os.Stderr, "release-verifier held status check failed: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
+
+	if strings.TrimSpace(*renderReleaseLeftFeed) != "" {
+		if err := renderFeedReleaseLeft(*renderReleaseLeftFeed, *pinnedRootPath, *channelStr, *minSeq); err != nil {
+			fmt.Fprintf(os.Stderr, "render of the release left failed: %v\n", err)
 			os.Exit(1)
 		}
 		return
@@ -397,11 +406,72 @@ func renderReleaseLeft(repoDir string, channel release.Channel, rel channelRelea
 		return rendered, err
 	}
 	if err != nil {
-		fmt.Printf("::error::Release %s is revoked, and %s, the release installs fall back to, does not render: %v\n", rel.newest.Version, rel.left.Version, err)
-		return 0, nil
+		return 0, reportFallbackRenderError(rel.newest.Version, rel.left.Version, err)
 	}
 	fmt.Printf("Release %s is revoked; installs fall back to %s (seq %d), which renders.\n", rel.newest.Version, rel.left.Version, rel.left.Sequence)
 	return rendered, nil
+}
+
+// reportFallbackRenderError reports that the release left after revoking the
+// newest one does not render, and returns nil when that must not stop the
+// revocation. A release that cannot render for this installation, such as one
+// naming a namespace the namespace map does not cover, is reported only. A
+// chart that is missing or does not match its digest, or a broken namespace
+// map, is a fault in the feed itself and still fails.
+func reportFallbackRenderError(revoked, left string, err error) error {
+	if errors.Is(err, releaseverifier.ErrChartDigestMismatch) ||
+		errors.Is(err, releaseverifier.ErrChartFetch) ||
+		errors.Is(err, releaseverifier.ErrInvalidNamespaceMap) {
+		return fmt.Errorf("release %s is revoked, and %s, the release installs fall back to, has a broken chart: %w", revoked, left, err)
+	}
+	fmt.Printf("::error::Release %s is revoked, and %s, the release installs fall back to, does not render: %v\n", revoked, left, err)
+	return nil
+}
+
+// renderFeedReleaseLeft renders the release an install without a running
+// release picks from an assembled feed, when the feed's newest release is
+// revoked. The re-sign job calls it after release-verifier render failed, and
+// it succeeds only when that release cannot render here and its charts are
+// intact, so the revocation is reported and still published.
+func renderFeedReleaseLeft(feedDir, pinnedPath, channelStr string, minSeq int64) error {
+	if pinnedPath == "" {
+		pinnedPath = filepath.Join(feedDir, "metadata", "1.root.json")
+	}
+	pinnedRoot, err := os.ReadFile(pinnedPath)
+	if err != nil {
+		return fmt.Errorf("read pinned root: %w", err)
+	}
+	ch, err := release.ParseChannel(channelStr)
+	if err != nil {
+		return err
+	}
+	res, err := releasetrust.Verify(context.Background(), releasetrust.NewFSRepository(os.DirFS(feedDir)), releasetrust.Request{
+		PinnedRoot:     pinnedRoot,
+		MinSequence:    minSeq,
+		Channel:        ch,
+		RunningUpdater: releasetrust.UpdaterVersion,
+		Now:            func() time.Time { return time.Now().UTC() },
+	})
+	if err != nil {
+		return fmt.Errorf("verify feed: %w", err)
+	}
+	newestSeq, newestDigest, err := newestRelease(res.State.Targets, ch)
+	if err != nil {
+		return err
+	}
+	if !res.Revocations.IsRevoked(newestDigest) || res.Manifest.Sequence == newestSeq {
+		return fmt.Errorf("the newest release on channel %s (seq %d) is not revoked, so it must render", ch, newestSeq)
+	}
+	revoked := fmt.Sprintf("seq %d", newestSeq)
+	if entry, ok := res.Revocations.Lookup(newestDigest); ok && entry.Version != "" {
+		revoked = entry.Version
+	}
+	rendered, err := verifyLatestCharts(feedDir, res.Manifest)
+	if err != nil {
+		return reportFallbackRenderError(revoked, res.Manifest.Version, err)
+	}
+	// Only a release that cannot render excuses a failed release-verifier render.
+	return fmt.Errorf("release %s is revoked, and %s, the release installs fall back to, renders %d objects here, so the failed render has another cause", revoked, res.Manifest.Version, rendered)
 }
 
 func verifyRootChain(metaDir, pinnedPath string, now time.Time) (*trustedmetadata.TrustedMetadata, string, error) {

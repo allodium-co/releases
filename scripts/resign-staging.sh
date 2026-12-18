@@ -720,14 +720,23 @@ if [[ -n "$RENDER_FEED_DIR" ]]; then
   fi
   if [[ "$RENDER_RC" -ne 0 ]]; then
     # A revocation must always be publishable. When the newest release is
-    # revoked, the release installs fall back to may be one that no longer
-    # renders; report it and publish the revocation anyway.
-    REVOKED_NEWEST="$(newest_release_revoked "${OUT_DIR}/staging")"
-    if [[ -z "$REVOKED_NEWEST" ]]; then
+    # revoked, the release installs fall back to may be one that cannot render
+    # here; that is reported and the revocation published anyway. A chart that
+    # is missing or does not match its digest still stops the publish.
+    if [[ -z "$(newest_release_revoked "${OUT_DIR}/staging")" ]]; then
       exit "$RENDER_RC"
     fi
-    FALLBACK_VERSION="$(printf '%s' "${VERIFY_JSON}" | jq -r '.version // empty' 2>/dev/null || true)"
-    echo "::error::Release ${REVOKED_NEWEST} is revoked, and ${FALLBACK_VERSION:-the release left}, the release installs fall back to, does not render. Publishing the revocation anyway; publish a newer release that renders."
+    echo "==> Newest release is revoked; checking why the release left does not render"
+    VERIFY_TMP="$(mktemp -d "${DATAPLANE_DIR}/.render_release_left.XXXXXX")"
+    cp "${SCRIPT_DIR}/verify_committed.go" "${VERIFY_TMP}/main.go"
+    (
+      cd "$DATAPLANE_DIR"
+      CGO_ENABLED=0 go run "./$(basename "$VERIFY_TMP")" \
+        -render-release-left "${RENDER_FEED_DIR}" \
+        -pinned-root "${RENDER_FEED_DIR}/metadata/1.root.json"
+    )
+    rm -rf "$VERIFY_TMP"
+    VERIFY_TMP=""
   fi
 fi
 
